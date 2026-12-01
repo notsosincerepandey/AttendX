@@ -301,3 +301,170 @@ export interface ClassPoll {
   createdAt: string;
   expiresAt?: string;
 }
+
+// ==============================================================================
+// University-Wide PDF Timetable Import Types
+// ==============================================================================
+
+export type ValidationSeverity = "error" | "warning" | "info";
+
+export interface PdfValidationIssue {
+  id: string;
+  severity: ValidationSeverity;
+  category:
+    | "scope"
+    | "subject"
+    | "faculty"
+    | "room"
+    | "time"
+    | "period"
+    | "duplicate"
+    | "conflict"
+    | "batch"
+    | "layout"
+    | "partial";
+  message: string;
+  timetableId?: string;
+  slotId?: string;
+  pageNumber?: number;
+  field?: string;
+}
+
+export interface NormalizedBoundingBox {
+  x: number; // 0..1 relative to page width
+  y: number; // 0..1 relative to page height
+  width: number; // 0..1 relative to page width
+  height: number; // 0..1 relative to page height
+}
+
+export interface ExtractedPdfSlot extends TimetableSlot {
+  id: string;
+  sourcePage: number;
+  rawCellText?: string;
+  boundingBox?: NormalizedBoundingBox;
+  cellColor?: string;
+  spanPeriods?: number;
+  mergedGroupId?: string;
+  confidence: "high" | "medium" | "low";
+  needsReview: boolean;
+  reviewReason?: string;
+}
+
+export interface ExtractedPdfTimetable {
+  id: string;
+  pageNumber: number;
+  pageNumbers: number[];
+  degree: string;
+  branch: string;
+  branchCode: string;
+  section: string;
+  room: string;
+  session: string;
+  academicYear: string;
+  semester: string;
+  batches: string[];
+  subjects: TimetableSubject[];
+  facultyLegend: Record<string, string>;
+  slots: ExtractedPdfSlot[];
+  scopeConfidence: "high" | "medium" | "low";
+  missingScopeFields: string[];
+  requiresManualReview: boolean;
+  reviewReasons: string[];
+  isPartialSchedule: boolean;
+  importMode: "REPLACE_SCOPE" | "MERGE_PARTIAL";
+  targetBatch?: "ALL" | "P1" | "P2" | "P3" | "P4";
+  existingMatch?: {
+    versionId: string;
+    versionLabel: string;
+    slotCount: number;
+    source: "database" | "static";
+  } | null;
+  layoutType: "standard_grid" | "transposed_grid" | "tabular" | "scanned" | "unrecognized";
+  rawHeaderText?: string;
+}
+
+export interface PdfPageExtractionStatus {
+  pageNumber: number;
+  status: "parsed" | "manual_review" | "error" | "empty";
+  timetablesDetected: number;
+  entriesExtracted: number;
+  isScanned: boolean;
+  error?: string;
+  message?: string;
+  pageWidth: number;
+  pageHeight: number;
+}
+
+export interface PdfImportBatchSummaryGroup {
+  academicYear: string;
+  semester: string;
+  branchCode: string;
+  branchName: string;
+  section: string;
+  batches: string[];
+  timetableId: string;
+  slotCount: number;
+  entriesCreated: number;
+  entriesReplaced: number;
+  importMode: "REPLACE_SCOPE" | "MERGE_PARTIAL";
+  isPartialSchedule: boolean;
+  errorCount: number;
+  warningCount: number;
+  needsReviewCount: number;
+}
+
+export interface UniversityPdfImportSummary {
+  totalPagesProcessed: number;
+  totalTimetableGridsDetected: number;
+  totalScheduleEntriesExtracted: number;
+  totalBranchesAffected: number;
+  totalSectionsAffected: number;
+  totalBatchesAffected: number;
+  totalEntriesToCreate: number;
+  totalEntriesToReplace: number;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  entriesRequiringManualReview: number;
+  pagesRequiringManualReview: number;
+  groupedBreakdown: PdfImportBatchSummaryGroup[];
+}
+
+export interface UniversityPdfImportPreview {
+  importSessionId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  extractedAt: string;
+  totalPages: number;
+  pagesProcessed: number;
+  pageStatuses: PdfPageExtractionStatus[];
+  timetables: ExtractedPdfTimetable[];
+  issues: PdfValidationIssue[];
+  summary: UniversityPdfImportSummary;
+}
+
+export interface PdfImportBatchRecord {
+  batchId: string;
+  fileName: string;
+  importedAt: string;
+  importedBy: string;
+  importedByEmail: string;
+  totalPages: number;
+  scopesAffected: {
+    academicYear: string;
+    semester: string;
+    branchCode: string;
+    section: string;
+    batch: string;
+    importMode: "REPLACE_SCOPE" | "MERGE_PARTIAL";
+    archiveAllBatches?: boolean;
+    slotCount: number;
+    versionId: string;
+    previousVersionId?: string | null;
+    archivedPreviousIds?: string[];
+  }[];
+  totalSchedulesImported: number;
+  importedVersionIds: string[];
+  previousVersionIds: string[];
+  status: "active" | "rolled_back" | "partial";
+}

@@ -17,6 +17,11 @@ import {
   PublishedTimetableVersion,
   UniversityTimetable,
   CreateSingleStudentInput,
+  TimetableSlot,
+  ExtractedPdfTimetable,
+  PdfImportBatchRecord,
+  PdfValidationIssue,
+  UniversityPdfImportSummary,
 } from "@/types";
 import {
   getAllBranches,
@@ -25,13 +30,16 @@ import {
   getSectionsForBranch,
   normalizeSection,
   getBranchFullName,
+  findTimetableForStudent,
 } from "@/data/extractedTimetables";
+import { validateUniversityPdfImport } from "@/lib/universityPdfTimetableParser";
 import { seedUserForTesting } from "@/lib/serverAuth";
 
 // In-memory test store for offline development and fast test runner execution
 export class ServerAdminStore {
   private students: Map<string, StudentDirectoryItem> = new Map();
   private publishedTimetables: Map<string, PublishedTimetableVersion> = new Map();
+  private importBatches: Map<string, PdfImportBatchRecord> = new Map();
 
   constructor() {
     this.resetToDefaults();
@@ -40,6 +48,7 @@ export class ServerAdminStore {
   public resetToDefaults(): void {
     this.students.clear();
     this.publishedTimetables.clear();
+    this.importBatches.clear();
 
     // Default seed students for isolated test runner
     const defaultStudents: StudentDirectoryItem[] = [
@@ -155,6 +164,24 @@ export class ServerAdminStore {
 
   public setPublishedTimetable(version: PublishedTimetableVersion): void {
     this.publishedTimetables.set(version.id, version);
+  }
+
+  public deletePublishedTimetable(id: string): void {
+    this.publishedTimetables.delete(id);
+  }
+
+  public getAllImportBatches(): PdfImportBatchRecord[] {
+    return Array.from(this.importBatches.values()).sort(
+      (a, b) => new Date(b.importedAt).getTime() - new Date(a.importedAt).getTime()
+    );
+  }
+
+  public getImportBatch(batchId: string): PdfImportBatchRecord | undefined {
+    return this.importBatches.get(batchId);
+  }
+
+  public setImportBatch(batch: PdfImportBatchRecord): void {
+    this.importBatches.set(batch.batchId, batch);
   }
 }
 
@@ -1762,7 +1789,26 @@ export async function serverGetTimetables(
 
   const supabase = await getSupabaseAdminClient();
   if (!supabase) {
-    const all = serverAdminStore.getAllPublishedTimetables();
+    let all = serverAdminStore.getAllPublishedTimetables();
+    if (filters?.academicYear && filters.academicYear !== "ALL") {
+      all = all.filter((v) => (v.academicYear || "1st Year") === filters.academicYear);
+    }
+    if (filters?.semester && filters.semester !== "ALL") {
+      all = all.filter((v) => v.semester === filters.semester);
+    }
+    if (filters?.branchCode && filters.branchCode !== "ALL") {
+      all = all.filter((v) => v.branchCode === filters.branchCode);
+    }
+    if (filters?.section && filters.section !== "ALL") {
+      all = all.filter((v) => v.section === filters.section);
+    }
+    if (filters?.status && filters.status !== "all") {
+      if (filters.status === "active") {
+        all = all.filter((v) => v.isActive && v.status !== "archived");
+      } else if (filters.status === "archived") {
+        all = all.filter((v) => !v.isActive || v.status === "archived");
+      }
+    }
     return { success: true, timetables: all };
   }
 
@@ -1925,5 +1971,1274 @@ export async function serverDeleteTimetables(
   } catch (err: any) {
     return { success: false, count: 0, error: err.message };
   }
+}
+
+// ============================================================================
+// UNIVERSITY-WIDE PDF TIMETABLE SAFE SCOPED PUBLISH & BATCH ROLLBACK
+// ============================================================================
+
+const DAY_ORDER: Record<string, number> = {
+  Monday: 1,
+  Tuesday: 2,
+  Wednesday: 3,
+  Thursday: 4,
+  Friday: 5,
+  Saturday: 6,
+};
+
+function sanitizeExtractedSlotToTimetableSlot(slot: ExtractedPdfTimetable["slots"][number]): TimetableSlot {
+  return {
+    id: slot.id,
+    day: slot.day,
+    period: slot.period,
+    startTime: slot.startTime,
+    endTime: slot.endTime,
+    subjectCode: slot.subjectCode,
+    subjectName: slot.subjectName,
+    faculty: slot.faculty,
+    room: slot.room,
+    category: slot.category,
+    batch: slot.batch,
+  };
+}
+
+/**
+ * Safely merges incoming partial-update slots into an existing timetable.
+ *
+ * Batch preservation rules:
+ * - ALL -> P1 (or P2/P3/P4) update: splits existing `"ALL"` slot cleanly into explicit
+ *   sibling batch clones (e.g. `P2`, or `P2..P4` when active) so non-updated batches
+ *   NEVER lose their scheduled class!
+ * - P1 -> ALL / P1+P2 -> ALL: unified `"ALL"` entry supersedes partial batch rows at `(day, period)`.
+ * - Independent batches (P1, P2, P3, P4) & multi-period practicals merge per `(day, period, batch)`.
+ * - Ambiguous incoming schedules (duplicate `(day, period, batch)` or mixing `"ALL"` + specific batch
+ *   in the same incoming slot set) are reported cleanly so publishing is blocked rather than guessed.
+ */
+export function mergePartialTimetableSlotsSafe(
+  existingSlots: TimetableSlot[],
+  incomingSlots: TimetableSlot[],
+  knownBatchesHint?: string[]
+): { slots: TimetableSlot[]; conflicts: string[] } {
+  const conflicts: string[] = [];
+  const validBatches = new Set(["ALL", "P1", "P2", "P3", "P4"]);
+
+  // 1. Validate incoming partial slots for ambiguity / self-conflicts
+  const incomingGroups = new Map<string, TimetableSlot[]>();
+  for (const rawInc of incomingSlots) {
+    const inc: TimetableSlot = {
+      ...rawInc,
+      batch: (rawInc.batch || "ALL").trim().toUpperCase(),
+    };
+    if (!validBatches.has(inc.batch)) {
+      conflicts.push(
+        `Incompatible batch "${inc.batch}" on ${inc.day} Period ${inc.period} (${inc.subjectCode}).`
+      );
+      continue;
+    }
+    const dpKey = `${inc.day}|${inc.period}`;
+    const list = incomingGroups.get(dpKey) || [];
+    if (list.some((x) => x.batch === inc.batch)) {
+      conflicts.push(
+        `Duplicate incoming partial entry on ${inc.day} Period ${inc.period} for Batch ${inc.batch}.`
+      );
+      continue;
+    }
+    if (
+      (inc.batch === "ALL" && list.some((x) => x.batch !== "ALL")) ||
+      (inc.batch !== "ALL" && list.some((x) => x.batch === "ALL"))
+    ) {
+      conflicts.push(
+        `Ambiguous incoming merge on ${inc.day} Period ${inc.period}: mixes full-section "ALL" and specific practical batch.`
+      );
+      continue;
+    }
+    list.push(inc);
+    incomingGroups.set(dpKey, list);
+  }
+
+  if (conflicts.length > 0) {
+    return { slots: existingSlots, conflicts };
+  }
+
+  // 2. Determine full practical batch roster for this section (at least P1..P2, up to P4 if used)
+  let maxBatchNum = 2;
+  const scanBatchNum = (b?: string) => {
+    const m = (b || "").trim().toUpperCase().match(/^P([1-4])$/);
+    if (m) {
+      maxBatchNum = Math.max(maxBatchNum, parseInt(m[1], 10));
+    }
+  };
+  for (const b of knownBatchesHint || []) scanBatchNum(b);
+  for (const s of existingSlots) scanBatchNum(s.batch);
+  for (const s of incomingSlots) scanBatchNum(s.batch);
+  const sectionBatches: string[] = [];
+  for (let i = 1; i <= maxBatchNum; i++) sectionBatches.push(`P${i}`);
+
+  // 3. Index existing slots by (day, period) and apply deterministic merge per cell
+  const result: TimetableSlot[] = [];
+  const handledExistingIds = new Set<TimetableSlot>();
+
+  for (const existing of existingSlots) {
+    const dpKey = `${existing.day}|${existing.period}`;
+    const incomingForDp = incomingGroups.get(dpKey);
+
+    // Untouched (day, period) preserved verbatim
+    if (!incomingForDp || incomingForDp.length === 0) {
+      result.push(existing);
+      handledExistingIds.add(existing);
+      continue;
+    }
+
+    const incomingHasAll = incomingForDp.some((x) => x.batch === "ALL");
+    const exBatch = (existing.batch || "ALL").trim().toUpperCase();
+
+    if (incomingHasAll) {
+      // ALL supersedes existing P1 / P1+P2 / ALL at this exact (day, period)
+      handledExistingIds.add(existing);
+      continue;
+    }
+
+    // Incoming updates specific batch(es), e.g. P1 or P1+P3
+    const incomingBatches = new Set(incomingForDp.map((x) => x.batch));
+
+    if (exBatch === "ALL") {
+      // Critical safety guarantee: preserve ALL sibling batches (P2, P3, P4...) untouched!
+      const preservedSiblingBatches = sectionBatches.filter((b) => !incomingBatches.has(b));
+      for (const siblingBatch of preservedSiblingBatches) {
+        result.push({
+          ...existing,
+          id: existing.id ? `${existing.id}-split-${siblingBatch}` : `split-${existing.day}-p${existing.period}-${siblingBatch}`,
+          batch: siblingBatch,
+        });
+      }
+      handledExistingIds.add(existing);
+    } else if (incomingBatches.has(exBatch)) {
+      // Incoming explicitly replaces this specific batch
+      handledExistingIds.add(existing);
+    } else {
+      // Other batch (e.g. P2 while incoming updates P1) stays untouched
+      result.push(existing);
+      handledExistingIds.add(existing);
+    }
+  }
+
+  for (const [, incList] of incomingGroups.entries()) {
+    for (const inc of incList) {
+      result.push(inc);
+    }
+  }
+
+  // Sort deterministically & verify no lingering overlap
+  const sorted = result.sort((a, b) => {
+    const dA = DAY_ORDER[a.day] || 99;
+    const dB = DAY_ORDER[b.day] || 99;
+    if (dA !== dB) return dA - dB;
+    if (a.period !== b.period) return a.period - b.period;
+    return a.batch.localeCompare(b.batch);
+  });
+
+  // Final post-merge invariant check
+  const dpCheck = new Map<string, Set<string>>();
+  for (const s of sorted) {
+    const k = `${s.day}|${s.period}`;
+    if (!dpCheck.has(k)) dpCheck.set(k, new Set());
+    const bSet = dpCheck.get(k)!;
+    if (bSet.has(s.batch) || (s.batch === "ALL" && bSet.size > 0) || (s.batch !== "ALL" && bSet.has("ALL"))) {
+      conflicts.push(
+        `Post-merge conflict on ${s.day} Period ${s.period}: batch overlap involving "${s.batch}" (${s.subjectCode}).`
+      );
+    }
+    bSet.add(s.batch);
+  }
+
+  return { slots: sorted, conflicts };
+}
+
+/**
+ * Backward-compatible wrapper around mergePartialTimetableSlotsSafe.
+ * Throws if an unresolvable merge ambiguity exists.
+ */
+export function mergePartialTimetableSlots(
+  existingSlots: TimetableSlot[],
+  incomingSlots: TimetableSlot[],
+  knownBatchesHint?: string[]
+): TimetableSlot[] {
+  const { slots, conflicts } = mergePartialTimetableSlotsSafe(
+    existingSlots,
+    incomingSlots,
+    knownBatchesHint
+  );
+  if (conflicts.length > 0) {
+    throw new Error(`Ambiguous partial timetable merge: ${conflicts[0]}`);
+  }
+  return slots;
+}
+
+// Mutex queue serializing concurrent in-memory PDF publish & rollback calls
+let inMemoryPdfTxQueue: Promise<void> = Promise.resolve();
+async function runSerializedMemoryPdfTx<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const prev = inMemoryPdfTxQueue;
+  inMemoryPdfTxQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Verifies that `published_by` resolves to a genuine existing row in Supabase `auth.users`
+ * without ever fabricating user IDs or bypassing database FK security.
+ */
+async function resolveAuthoritativePublisherId(
+  supabase: NonNullable<Awaited<ReturnType<typeof getSupabaseAdminClient>>>,
+  adminUser: UserAccount
+): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (uuidRegex.test(adminUser.id || "")) {
+    try {
+      const { data, error } = await supabase.auth.admin.getUserById(adminUser.id);
+      if (!error && data?.user?.id) {
+        return { ok: true, userId: data.user.id };
+      }
+    } catch {
+      // Fall through to email lookup
+    }
+  }
+
+  // Fallback for valid HMAC sessions where session user.id wasn't synced from auth.users
+  if (adminUser.email) {
+    try {
+      const { data: prof } = await supabase
+        .from("student_profiles")
+        .select("user_id")
+        .eq("email", adminUser.email.toLowerCase())
+        .eq("role", "admin")
+        .maybeSingle();
+      if (prof?.user_id && uuidRegex.test(prof.user_id)) {
+        const { data: authCheck } = await supabase.auth.admin.getUserById(prof.user_id);
+        if (authCheck?.user?.id) {
+          return { ok: true, userId: authCheck.user.id };
+        }
+      }
+    } catch {
+      // Ignore profile miss
+    }
+
+    try {
+      const { data: listed } = await supabase.auth.admin.listUsers({ page: 1, perPage: 50 });
+      const matchedAuth = listed?.users?.find(
+        (u: any) => (u.email || "").toLowerCase() === adminUser.email.toLowerCase()
+      );
+      if (matchedAuth?.id) {
+        return { ok: true, userId: matchedAuth.id };
+      }
+    } catch {
+      // Fall through to explicit FK error
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      "Database Integrity Guard: No matching Supabase auth.users account exists for the signed-in Administrator. Please sign in or initialize your Supabase Admin account first.",
+  };
+}
+
+async function fetchActiveVersionsSnapshot(
+  supabase: Awaited<ReturnType<typeof getSupabaseAdminClient>>
+): Promise<PublishedTimetableVersion[]> {
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("published_timetable_versions")
+        .select("*")
+        .eq("is_active", true);
+      if (!error && data) {
+        return data.map((row: any) => ({
+          id: row.id,
+          branchCode: row.branch_code,
+          section: row.section,
+          batch: row.batch,
+          academicSession: row.academic_session,
+          academicYear: row.academic_year || "1st Year",
+          semester: row.semester,
+          versionLabel: row.version_label,
+          publishedBy: row.published_by,
+          publishedByEmail: row.published_by_email,
+          publishedAt: row.published_at,
+          timetableData: row.timetable_data,
+          slotCount: row.slot_count,
+          isActive: row.is_active,
+          status: row.status || "active",
+        }));
+      }
+    } catch {
+      // Fallback handled below
+    }
+  }
+  return serverAdminStore
+    .getAllPublishedTimetables()
+    .filter((v) => v.isActive && v.status !== "archived");
+}
+
+function mapSupabaseVersionRow(row: any): PublishedTimetableVersion {
+  return {
+    id: row.id,
+    branchCode: row.branch_code,
+    section: row.section,
+    batch: row.batch,
+    academicSession: row.academic_session,
+    academicYear: row.academic_year || "1st Year",
+    semester: row.semester,
+    versionLabel: row.version_label,
+    publishedBy: row.published_by,
+    publishedByEmail: row.published_by_email,
+    publishedAt: row.published_at,
+    timetableData: row.timetable_data,
+    slotCount: row.slot_count,
+    isActive: row.is_active,
+    status: row.status || (row.is_active ? "active" : "archived"),
+  };
+}
+
+/**
+ * Publishes an approved batch of University-Wide PDF timetables safely and atomically:
+ * - Re-validates server-side (blocks when blocking errors remain)
+ * - Enforces explicit admin confirmation
+ * - Isolates scopes cleanly and handles REPLACE_SCOPE vs MERGE_PARTIAL
+ * - Snapshots prior active versions and automatically rolls back all changes on failure
+ */
+export async function serverPublishUniversityPdfTimetables(
+  adminUser: UserAccount,
+  input: {
+    fileName: string;
+    totalPages: number;
+    timetables: ExtractedPdfTimetable[];
+    selectedTimetableIds?: string[];
+    confirmed: boolean;
+    versionLabelPrefix?: string;
+    simulateFailureAtIndex?: number;
+  }
+): Promise<{
+  success: boolean;
+  batch?: PdfImportBatchRecord;
+  publishedVersions?: PublishedTimetableVersion[];
+  validationIssues?: PdfValidationIssue[];
+  summary?: UniversityPdfImportSummary;
+  error?: string;
+  rolledBack?: boolean;
+}> {
+  if (adminUser.role !== "admin") {
+    return {
+      success: false,
+      error: "Access Denied: Only administrators are authorized to publish university timetables.",
+    };
+  }
+
+  if (!input.confirmed) {
+    return {
+      success: false,
+      error: "Explicit confirmation is required before publishing extracted timetables.",
+    };
+  }
+
+  const targetTimetables =
+    input.selectedTimetableIds && input.selectedTimetableIds.length > 0
+      ? input.timetables.filter((tt) => input.selectedTimetableIds!.includes(tt.id))
+      : input.timetables;
+
+  if (targetTimetables.length === 0) {
+    return {
+      success: false,
+      error: "No timetable scopes selected for publication.",
+    };
+  }
+
+  const supabase = await getSupabaseAdminClient();
+  const activeVersions = await fetchActiveVersionsSnapshot(supabase);
+
+  // Explicit Duplicate & Mixed Scope Gate before revalidation / DB work
+  const seenBatchScopes = new Map<string, number>();
+  const seenFullReplaceScopes = new Map<string, number>();
+  for (const tt of targetTimetables) {
+    const tBatch = (tt.targetBatch || "ALL").trim().toUpperCase();
+    const baseKey = `${(tt.academicYear || "").trim().toLowerCase()}|${(tt.semester || "").trim().toLowerCase()}|${(tt.branchCode || "").trim().toUpperCase()}|${normalizeSection(tt.section)}`;
+    const batchKey = `${baseKey}|${tBatch}`;
+    const prevPage = seenBatchScopes.get(batchKey);
+    if (prevPage !== undefined) {
+      return {
+        success: false,
+        error: `Publish blocked: Duplicate scope detected inside this upload for ${tt.academicYear} ${tt.semester} ${tt.branchCode} ${normalizeSection(tt.section)} (${tBatch}) (Pages ${prevPage} & ${tt.pageNumber}). Consolidate or uncheck duplicate scopes first.`,
+      };
+    }
+    const isFullReplace = tt.importMode === "REPLACE_SCOPE" && tBatch === "ALL";
+    if (isFullReplace && Array.from(seenBatchScopes.keys()).some((k) => k.startsWith(`${baseKey}|`))) {
+      return {
+        success: false,
+        error: `Publish blocked: Full-scope replacement for ${tt.academicYear} ${tt.semester} ${tt.branchCode} ${normalizeSection(tt.section)} conflicts with another batch entry in the same upload.`,
+      };
+    }
+    if (seenFullReplaceScopes.has(baseKey)) {
+      return {
+        success: false,
+        error: `Publish blocked: Entry for ${tt.academicYear} ${tt.semester} ${tt.branchCode} ${normalizeSection(tt.section)} (${tBatch}) conflicts with a full-scope replacement in the same upload.`,
+      };
+    }
+    seenBatchScopes.set(batchKey, tt.pageNumber);
+    if (isFullReplace) seenFullReplaceScopes.set(baseKey, tt.pageNumber);
+  }
+
+  // Server-side re-validation before committing anything
+  const revalidation = validateUniversityPdfImport(targetTimetables, activeVersions);
+  if (revalidation.summary.errorCount > 0) {
+    const firstErr = revalidation.issues.find((i) => i.severity === "error");
+    return {
+      success: false,
+      error: `Publish blocked: ${revalidation.summary.errorCount} blocking validation error(s) remain${
+        firstErr ? ` (e.g., ${firstErr.message})` : ""
+      }. Resolve or exclude conflicted scopes first.`,
+      validationIssues: revalidation.issues,
+      summary: revalidation.summary,
+    };
+  }
+
+  // Verify publisher UUID in Supabase auth.users before building DB records
+  let effectivePublisherId = adminUser.id;
+  if (supabase) {
+    const authRes = await resolveAuthoritativePublisherId(supabase, adminUser);
+    if (!authRes.ok) {
+      return {
+        success: false,
+        error: authRes.error,
+      };
+    }
+    effectivePublisherId = authRes.userId;
+  }
+
+  const batchId = crypto.randomUUID();
+  const importedAt = new Date().toISOString();
+  const shortTag = (input.versionLabelPrefix || "pdf").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 18) || "pdf";
+  const versionLabel = `${shortTag}-${importedAt.slice(0, 10).replace(/-/g, "")}-${batchId.slice(0, 6)}`;
+
+  const batchRecord: PdfImportBatchRecord = {
+    batchId,
+    fileName: String(input.fileName || "university-timetable.pdf").slice(0, 180),
+    importedAt,
+    importedBy: effectivePublisherId,
+    importedByEmail: adminUser.email,
+    totalPages: input.totalPages,
+    scopesAffected: [],
+    totalSchedulesImported: 0,
+    importedVersionIds: [],
+    previousVersionIds: [],
+    status: "active",
+  };
+
+  // Pre-build versions per scope so payload consistency and merge safety are verified before any DB write
+  const preparedEntries: {
+    versionRecord: PublishedTimetableVersion;
+    matchingActiveIds: string[];
+    archiveAllBatches: boolean;
+    scopeInfo: PdfImportBatchRecord["scopesAffected"][number];
+  }[] = [];
+
+  for (const tt of revalidation.enrichedTimetables) {
+    const branchCode = tt.branchCode.trim().toUpperCase().slice(0, 50);
+    const section = normalizeSection(tt.section).slice(0, 50);
+    const academicYear = (tt.academicYear || "1st Year").trim().slice(0, 50);
+    const semester = (tt.semester || "Semester I").trim().slice(0, 50);
+    const academicSession = (tt.session || "2026-27").trim().slice(0, 50);
+
+    const targetBatch = (tt.targetBatch || "ALL").trim().toUpperCase() as "ALL" | "P1" | "P2" | "P3" | "P4";
+    const archiveAllBatches = tt.importMode === "REPLACE_SCOPE" && targetBatch === "ALL";
+
+    // Scope active version matching:
+    // - Full REPLACE_SCOPE ("ALL") archives ALL batches in the exact (branch, section, year, semester).
+    // - Batch-specific publish OR MERGE_PARTIAL only archives active rows matching `targetBatch`,
+    //   leaving sibling coexisting batches (ALL / P1 / P2) intact!
+    const allScopeActive = activeVersions.filter(
+      (v) =>
+        v.branchCode.toUpperCase() === branchCode &&
+        normalizeSection(v.section) === section &&
+        (v.academicYear || "1st Year") === academicYear &&
+        v.semester === semester &&
+        v.isActive
+    );
+    const matchingBatchActive = allScopeActive.filter(
+      (v) => (v.batch || "ALL").toUpperCase() === targetBatch
+    );
+    const matchingAllActive = allScopeActive.filter(
+      (v) => (v.batch || "ALL").toUpperCase() === "ALL"
+    );
+    const targetsToArchive = archiveAllBatches ? allScopeActive : matchingBatchActive;
+
+    const incomingSlots = tt.slots.map(sanitizeExtractedSlotToTimetableSlot);
+    let finalSlots = incomingSlots;
+    let finalSubjects: UniversityTimetable["subjects"] = [...tt.subjects];
+    const finalFaculty: Record<string, string> = { ...tt.facultyLegend };
+
+    if (tt.importMode === "MERGE_PARTIAL") {
+      const priorDb = matchingBatchActive[0] || matchingAllActive[0];
+      const staticFallback =
+        !priorDb && academicYear === "1st Year" && semester === "Semester I"
+          ? findTimetableForStudent({ branchCode, section, academicYear, semester })
+          : null;
+      const baseTimetable = (priorDb?.timetableData || staticFallback) as
+        | (Partial<UniversityTimetable> & { _facultyLegend?: Record<string, string> })
+        | null
+        | undefined;
+      if (baseTimetable) {
+        const mergedRes = mergePartialTimetableSlotsSafe(
+          baseTimetable.slots || [],
+          incomingSlots,
+          baseTimetable.batches
+        );
+        if (mergedRes.conflicts.length > 0) {
+          return {
+            success: false,
+            error: `Merge blocked for ${branchCode} ${section} (${academicYear} ${semester}): ${mergedRes.conflicts[0]}`,
+          };
+        }
+        finalSlots = mergedRes.slots;
+        const subjMap = new Map<string, UniversityTimetable["subjects"][number]>(
+          (baseTimetable.subjects || []).map((s) => [s.code.toUpperCase(), s])
+        );
+        for (const s of finalSubjects) {
+          subjMap.set(s.code.toUpperCase(), s);
+        }
+        finalSubjects = Array.from(subjMap.values());
+        for (const [k, v] of Object.entries(baseTimetable._facultyLegend || {})) {
+          if (!finalFaculty[k] && typeof v === "string") finalFaculty[k] = v;
+        }
+      }
+    }
+
+    const versionId = crypto.randomUUID();
+    const archivedPrevIds = targetsToArchive.map((m) => m.id);
+    const previousVersionId = archivedPrevIds[0] || null;
+
+    const scopeEntry: PdfImportBatchRecord["scopesAffected"][number] = {
+      academicYear,
+      semester,
+      branchCode,
+      section,
+      batch: targetBatch,
+      importMode: tt.importMode,
+      archiveAllBatches,
+      slotCount: finalSlots.length,
+      versionId,
+      previousVersionId,
+      archivedPreviousIds: archivedPrevIds,
+    };
+
+    batchRecord.scopesAffected.push(scopeEntry);
+    batchRecord.importedVersionIds.push(versionId);
+    for (const prev of targetsToArchive) {
+      if (!batchRecord.previousVersionIds.includes(prev.id)) {
+        batchRecord.previousVersionIds.push(prev.id);
+      }
+    }
+
+    const timetableData: UniversityTimetable & {
+      _importBatch?: PdfImportBatchRecord;
+      _facultyLegend?: Record<string, string>;
+    } = {
+      id: versionId,
+      pageNumber: tt.pageNumber,
+      degree: tt.degree || (branchCode === "BBA" ? "B.B.A." : branchCode === "PHARM" ? "B.Pharm." : "B.Tech."),
+      branch: tt.branch || getBranchFullName(branchCode),
+      branchCode,
+      section,
+      room: tt.room || "",
+      session: academicSession,
+      academicYear,
+      semester,
+      batches: Array.from(new Set([targetBatch, ...finalSlots.map((s) => s.batch).filter((b) => b !== "ALL")])),
+      isVerified: true,
+      subjects: finalSubjects,
+      slots: finalSlots,
+      _facultyLegend: finalFaculty,
+      _importBatch: batchRecord,
+    };
+
+    preparedEntries.push({
+      versionRecord: {
+        id: versionId,
+        branchCode,
+        section,
+        batch: targetBatch,
+        academicSession,
+        academicYear,
+        semester,
+        versionLabel,
+        publishedBy: effectivePublisherId,
+        publishedByEmail: adminUser.email,
+        publishedAt: importedAt,
+        timetableData,
+        slotCount: finalSlots.length,
+        isActive: true,
+        status: "active",
+      },
+      matchingActiveIds: archivedPrevIds,
+      archiveAllBatches,
+      scopeInfo: scopeEntry,
+    });
+  }
+
+  batchRecord.totalSchedulesImported = preparedEntries.length;
+
+  if (supabase) {
+    try {
+      const rpcEntries = preparedEntries.map((pe) => ({
+        id: pe.versionRecord.id,
+        branch_code: pe.versionRecord.branchCode,
+        section: pe.versionRecord.section,
+        batch: pe.versionRecord.batch,
+        academic_session: pe.versionRecord.academicSession,
+        academic_year: pe.versionRecord.academicYear,
+        semester: pe.versionRecord.semester,
+        version_label: pe.versionRecord.versionLabel,
+        published_by: pe.versionRecord.publishedBy,
+        published_by_email: pe.versionRecord.publishedByEmail,
+        published_at: pe.versionRecord.publishedAt,
+        timetable_data: {
+          ...pe.versionRecord.timetableData,
+          _importBatch: batchRecord,
+        },
+        slot_count: pe.versionRecord.slotCount,
+        archive_all_batches: pe.archiveAllBatches,
+        matching_active_ids: pe.matchingActiveIds,
+      }));
+
+      const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+        "publish_university_pdf_batch_atomic",
+        { p_entries: rpcEntries }
+      );
+
+      if (rpcErr) {
+        if (
+          rpcErr.code === "PGRST202" ||
+          /publish_university_pdf_batch_atomic/i.test(rpcErr.message)
+        ) {
+          throw new Error(
+            "Required atomic publish RPC function `publish_university_pdf_batch_atomic` is not installed in Supabase. Apply migration `20261201000100_atomic_pdf_timetable_rpc.sql` first."
+          );
+        }
+        throw new Error(rpcErr.message);
+      }
+
+      if (!rpcResult?.success) {
+        throw new Error("Atomic publish transaction aborted without committing.");
+      }
+
+      const createdIds: string[] = preparedEntries.map((p) => p.versionRecord.id);
+      const { data: insertedRows } = await supabase
+        .from("published_timetable_versions")
+        .select("*")
+        .in("id", createdIds);
+
+      const publishedVersions = (insertedRows || []).map(mapSupabaseVersionRow);
+      serverAdminStore.setImportBatch(batchRecord);
+
+      return {
+        success: true,
+        batch: batchRecord,
+        publishedVersions,
+        validationIssues: revalidation.issues,
+        summary: revalidation.summary,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        rolledBack: true,
+        error: `Publish aborted safely by database transaction (zero partial changes committed): ${err.message}`,
+      };
+    }
+  }
+
+  // Non-production / synthetic in-memory test harness (serialized + atomic snapshot)
+  if (process.env.NODE_ENV === "production") {
+    return {
+      success: false,
+      error: "Persistence unavailable: Supabase credentials are required in production.",
+    };
+  }
+
+  return runSerializedMemoryPdfTx(async () => {
+    const archivedPriorIds: string[] = [];
+    const createdVersionIds: string[] = [];
+    const publishedVersions: PublishedTimetableVersion[] = [];
+
+    const prevMemorySnapshots = new Map<string, PublishedTimetableVersion>();
+    for (const v of serverAdminStore.getAllPublishedTimetables()) {
+      prevMemorySnapshots.set(v.id, { ...v });
+    }
+
+    try {
+      // Re-verify inside serialized critical section against concurrent modifications
+      const currentActiveNow = serverAdminStore
+        .getAllPublishedTimetables()
+        .filter((v) => v.isActive && v.status !== "archived");
+
+      for (const pe of preparedEntries) {
+        const expectedSet = new Set(pe.matchingActiveIds);
+        const currentScopeActive = currentActiveNow.filter(
+          (v) =>
+            v.branchCode.toUpperCase() === pe.versionRecord.branchCode &&
+            normalizeSection(v.section) === pe.versionRecord.section &&
+            (v.academicYear || "1st Year") === pe.versionRecord.academicYear &&
+            v.semester === pe.versionRecord.semester &&
+            (pe.archiveAllBatches || (v.batch || "ALL").toUpperCase() === pe.versionRecord.batch)
+        );
+        const unexpected = currentScopeActive.find((v) => !expectedSet.has(v.id));
+        if (unexpected) {
+          throw new Error(
+            `CONCURRENT_MODIFICATION: Scope ${pe.versionRecord.branchCode} ${pe.versionRecord.section} (${pe.versionRecord.academicYear} ${pe.versionRecord.semester} batch ${pe.versionRecord.batch}) was modified concurrently by version ${unexpected.id}. Refresh and retry.`
+          );
+        }
+      }
+
+      for (let i = 0; i < preparedEntries.length; i++) {
+        if (input.simulateFailureAtIndex !== undefined && i === input.simulateFailureAtIndex) {
+          throw new Error(`Simulated atomic publish failure at scope index ${i}.`);
+        }
+        const { versionRecord, matchingActiveIds } = preparedEntries[i];
+        for (const prevId of matchingActiveIds) {
+          const existing = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === prevId);
+          if (existing) {
+            const existingTd = { ...(existing.timetableData || {}), _archivedByBatchId: batchId };
+            serverAdminStore.setPublishedTimetable({
+              ...existing,
+              isActive: false,
+              status: "archived",
+              timetableData: existingTd,
+            });
+            archivedPriorIds.push(prevId);
+          }
+        }
+        const finalRecord: PublishedTimetableVersion = {
+          ...versionRecord,
+          timetableData: {
+            ...versionRecord.timetableData,
+            _importBatch: batchRecord,
+          },
+        };
+        serverAdminStore.setPublishedTimetable(finalRecord);
+        createdVersionIds.push(finalRecord.id);
+        publishedVersions.push(finalRecord);
+      }
+
+      serverAdminStore.setImportBatch(batchRecord);
+      return {
+        success: true,
+        batch: batchRecord,
+        publishedVersions,
+        validationIssues: revalidation.issues,
+        summary: revalidation.summary,
+      };
+    } catch (err: any) {
+      for (const id of createdVersionIds) {
+        serverAdminStore.deletePublishedTimetable(id);
+      }
+      for (const prevId of archivedPriorIds) {
+        const snap = prevMemorySnapshots.get(prevId);
+        if (snap) {
+          serverAdminStore.setPublishedTimetable(snap);
+        }
+      }
+      return {
+        success: false,
+        rolledBack: true,
+        error: `Publish failed cleanly and rolled back all partial changes: ${err.message}`,
+      };
+    }
+  });
+}
+
+/**
+ * Lists all traceable University-Wide PDF import batches along with live active/rolled-back status.
+ */
+export async function serverGetPdfImportBatches(
+  adminUser: UserAccount
+): Promise<{ success: boolean; batches: PdfImportBatchRecord[]; error?: string }> {
+  if (adminUser.role !== "admin") {
+    return { success: false, batches: [], error: "Access Denied." };
+  }
+
+  const batchMap = new Map<string, PdfImportBatchRecord>();
+  const versionsById = new Map<string, PublishedTimetableVersion>();
+
+  const supabase = await getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from("published_timetable_versions")
+        .select("*")
+        .order("published_at", { ascending: false })
+        .limit(500);
+      if (!error && data) {
+        for (const row of data) {
+          const mapped = mapSupabaseVersionRow(row);
+          versionsById.set(mapped.id, mapped);
+          const embeddedBatch = (row.timetable_data as any)?._importBatch as
+            | PdfImportBatchRecord
+            | undefined;
+          if (embeddedBatch && embeddedBatch.batchId && !batchMap.has(embeddedBatch.batchId)) {
+            batchMap.set(embeddedBatch.batchId, { ...embeddedBatch });
+          }
+        }
+      }
+    } catch {
+      // ignore fallback to memory
+    }
+  } else {
+    for (const v of serverAdminStore.getAllPublishedTimetables()) {
+      versionsById.set(v.id, v);
+      const embeddedBatch = (v.timetableData as any)?._importBatch as
+        | PdfImportBatchRecord
+        | undefined;
+      if (embeddedBatch && embeddedBatch.batchId && !batchMap.has(embeddedBatch.batchId)) {
+        batchMap.set(embeddedBatch.batchId, { ...embeddedBatch });
+      }
+    }
+  }
+
+  for (const memBatch of serverAdminStore.getAllImportBatches()) {
+    if (!batchMap.has(memBatch.batchId)) {
+      batchMap.set(memBatch.batchId, { ...memBatch });
+    }
+  }
+
+  // Reconcile live active state from existing version rows
+  const batches = Array.from(batchMap.values())
+    .map((batch) => {
+      if (batch.status === "rolled_back") return batch;
+      const versionStates = batch.importedVersionIds
+        .map((id) => versionsById.get(id))
+        .filter((v): v is PublishedTimetableVersion => Boolean(v));
+      if (versionStates.length === 0) return batch;
+      const activeCount = versionStates.filter((v) => v.isActive && v.status !== "archived").length;
+      const status: PdfImportBatchRecord["status"] =
+        activeCount === 0
+          ? "rolled_back"
+          : activeCount < batch.importedVersionIds.length
+          ? "partial"
+          : "active";
+      return { ...batch, status };
+    })
+    .sort((a, b) => new Date(b.importedAt).getTime() - new Date(a.importedAt).getTime());
+
+  return { success: true, batches };
+}
+
+/**
+ * Safely rolls back an entire University-Wide PDF import batch:
+ * - Uses atomic Postgres RPC (`rollback_university_pdf_batch_atomic`) in Supabase mode
+ * - Refuses stale rollbacks whenever ANY scope in the batch has newer active versions
+ * - Rejects repeated rollbacks cleanly (idempotent status check + advisory lock)
+ * - Guarantees zero partial mutations if an error occurs mid-rollback
+ */
+export async function serverRollbackPdfImportBatch(
+  adminUser: UserAccount,
+  batchId: string,
+  internalOptions?: {
+    simulateRollbackFailureAtIndex?: number;
+  }
+): Promise<{
+  success: boolean;
+  archivedCount: number;
+  restoredCount: number;
+  rolledBackOnError?: boolean;
+  error?: string;
+}> {
+  if (adminUser.role !== "admin") {
+    return { success: false, archivedCount: 0, restoredCount: 0, error: "Access Denied." };
+  }
+
+  const cleanBatchId = String(batchId || "").trim();
+  if (!cleanBatchId) {
+    return { success: false, archivedCount: 0, restoredCount: 0, error: "Invalid batchId." };
+  }
+
+  const supabase = await getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+        "rollback_university_pdf_batch_atomic",
+        { p_batch_id: cleanBatchId }
+      );
+
+      if (rpcErr) {
+        if (
+          rpcErr.code === "PGRST202" ||
+          /rollback_university_pdf_batch_atomic/i.test(rpcErr.message)
+        ) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error:
+              "Required atomic rollback RPC function `rollback_university_pdf_batch_atomic` is not installed in Supabase. Apply migration `20261201000100_atomic_pdf_timetable_rpc.sql` first.",
+          };
+        }
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: rpcErr.message,
+        };
+      }
+
+      const memBatch = serverAdminStore.getImportBatch(cleanBatchId);
+      if (memBatch) {
+        serverAdminStore.setImportBatch({ ...memBatch, status: "rolled_back" });
+      }
+
+      return {
+        success: true,
+        archivedCount: Number(rpcResult?.archived_count || 0),
+        restoredCount: Number(rpcResult?.restored_count || 0),
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        archivedCount: 0,
+        restoredCount: 0,
+        error: err.message,
+      };
+    }
+  }
+
+  // In-memory store rollback (serialized & atomic snapshot)
+  if (process.env.NODE_ENV === "production") {
+    return {
+      success: false,
+      archivedCount: 0,
+      restoredCount: 0,
+      error: "Persistence unavailable: Supabase credentials are required in production.",
+    };
+  }
+
+  return runSerializedMemoryPdfTx(async () => {
+    const { batches } = await serverGetPdfImportBatches(adminUser);
+    const targetBatch = batches.find((b) => b.batchId === cleanBatchId);
+    if (!targetBatch) {
+      return {
+        success: false,
+        archivedCount: 0,
+        restoredCount: 0,
+        error: "Import batch not found.",
+      };
+    }
+
+    if (targetBatch.status === "rolled_back") {
+      return {
+        success: false,
+        archivedCount: 0,
+        restoredCount: 0,
+        error: "This import batch has already been rolled back.",
+      };
+    }
+
+    const allVersionsNow = serverAdminStore.getAllPublishedTimetables();
+    const batchRowSet = new Set(targetBatch.importedVersionIds);
+    const validatedRestoreIds: string[] = [];
+    const restoreKeys = new Set<string>();
+
+    // Critical stale-rollback, coexistence, and provenance verification per affected scope
+    for (const sc of targetBatch.scopesAffected) {
+      const scBatch = (sc.batch || "ALL").trim().toUpperCase();
+      const archiveAll =
+        sc.archiveAllBatches ?? (scBatch === "ALL" && sc.importMode === "REPLACE_SCOPE");
+      const importedRow = allVersionsNow.find(
+        (v) => v.id === sc.versionId && batchRowSet.has(v.id)
+      );
+      if (!importedRow) {
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: `Invalid batch metadata: imported version ${sc.versionId} does not belong to batch ${cleanBatchId}.`,
+        };
+      }
+
+      const allActiveForScope = allVersionsNow.filter(
+        (v) =>
+          v.isActive &&
+          v.status !== "archived" &&
+          v.branchCode.toUpperCase() === sc.branchCode.toUpperCase() &&
+          normalizeSection(v.section) === normalizeSection(sc.section) &&
+          (v.academicYear || "1st Year") === (sc.academicYear || "1st Year") &&
+          v.semester === sc.semester
+      );
+      const sameBatchActive = allActiveForScope.filter(
+        (v) => (v.batch || "ALL").toUpperCase() === scBatch
+      );
+
+      if (sameBatchActive.length !== 1 || sameBatchActive[0].id !== sc.versionId) {
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: `Stale rollback rejected: Scope ${sc.branchCode} ${sc.section} (${sc.academicYear} ${sc.semester} batch ${scBatch}) has newer or modified timetable versions. Rollback aborted to preserve newer changes.`,
+        };
+      }
+
+      if (archiveAll) {
+        if (allActiveForScope.length !== 1 || allActiveForScope[0].id !== sc.versionId) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Stale rollback rejected: Scope ${sc.branchCode} ${sc.section} (${sc.academicYear} ${sc.semester}) has newer or coexisting batch versions.`,
+          };
+        }
+      } else if (scBatch === "ALL") {
+        const newerOther = allActiveForScope.find(
+          (v) =>
+            v.id !== sc.versionId &&
+            new Date(v.publishedAt || 0).getTime() > new Date(importedRow.publishedAt || 0).getTime()
+        );
+        if (newerOther) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Stale rollback rejected: Scope ${sc.branchCode} ${sc.section} (${sc.academicYear} ${sc.semester}) has newer version ${newerOther.id}.`,
+          };
+        }
+      } else {
+        const newerAll = allActiveForScope.find(
+          (v) =>
+            v.id !== sc.versionId &&
+            (v.batch || "ALL").toUpperCase() === "ALL" &&
+            new Date(v.publishedAt || 0).getTime() > new Date(importedRow.publishedAt || 0).getTime()
+        );
+        if (newerAll) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Stale rollback rejected: Batch ${scBatch} was superseded by newer ALL version ${newerAll.id}.`,
+          };
+        }
+      }
+
+      const candidatePrevIds =
+        Array.isArray(sc.archivedPreviousIds)
+          ? sc.archivedPreviousIds
+          : sc.previousVersionId
+          ? [sc.previousVersionId]
+          : [];
+
+      for (const prevId of candidatePrevIds) {
+        const prevRow = allVersionsNow.find((v) => v.id === prevId);
+        if (!prevRow) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Cannot roll back: Prior version ${prevId} for ${sc.branchCode} ${sc.section} no longer exists.`,
+          };
+        }
+        if (batchRowSet.has(prevRow.id)) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior version: ${prevId} was created by this same batch.`,
+          };
+        }
+        if (
+          prevRow.branchCode.toUpperCase() !== sc.branchCode.toUpperCase() ||
+          normalizeSection(prevRow.section) !== normalizeSection(sc.section) ||
+          (prevRow.academicYear || "1st Year") !== (sc.academicYear || "1st Year") ||
+          prevRow.semester !== sc.semester
+        ) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior scope: ${prevId} belongs to ${prevRow.branchCode} ${prevRow.section}, not ${sc.branchCode} ${sc.section}.`,
+          };
+        }
+        if (!archiveAll && (prevRow.batch || "ALL").toUpperCase() !== scBatch) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior batch: rollback for batch ${scBatch} cannot reactivate ${prevId} (batch ${prevRow.batch}).`,
+          };
+        }
+        if (prevRow.isActive || (prevRow.status && prevRow.status !== "archived")) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior state: ${prevId} is not archived.`,
+          };
+        }
+        if (
+          new Date(prevRow.publishedAt || 0).getTime() >
+          new Date(importedRow.publishedAt || 0).getTime()
+        ) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior version: ${prevId} is newer than this import batch.`,
+          };
+        }
+        const archivedByBatch = (prevRow.timetableData as any)?._archivedByBatchId;
+        if (archivedByBatch && archivedByBatch !== cleanBatchId) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Invalid prior provenance: ${prevId} was archived by another operation (${archivedByBatch}), not batch ${cleanBatchId}.`,
+          };
+        }
+
+        const rKey = `${(sc.academicYear || "1st Year").toLowerCase()}|${sc.semester.toLowerCase()}|${sc.branchCode.toUpperCase()}|${normalizeSection(sc.section)}|${(prevRow.batch || "ALL").toUpperCase()}`;
+        if (restoreKeys.has(rKey)) {
+          return {
+            success: false,
+            archivedCount: 0,
+            restoredCount: 0,
+            error: `Duplicate prior restore target for ${rKey}.`,
+          };
+        }
+        restoreKeys.add(rKey);
+        if (!validatedRestoreIds.includes(prevId)) validatedRestoreIds.push(prevId);
+      }
+    }
+
+    // Defensive check on every ID in top-level previousVersionIds (reject tampered/unrelated IDs)
+    for (const prevId of targetBatch.previousVersionIds || []) {
+      if (validatedRestoreIds.includes(prevId)) continue;
+      const prevRow = allVersionsNow.find((v) => v.id === prevId);
+      if (!prevRow) {
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: `Cannot roll back: Prior version ${prevId} no longer exists.`,
+        };
+      }
+      const matchingScope = targetBatch.scopesAffected.find((sc) => {
+        const scBatch = (sc.batch || "ALL").trim().toUpperCase();
+        const archiveAll =
+          sc.archiveAllBatches ?? (scBatch === "ALL" && sc.importMode === "REPLACE_SCOPE");
+        return (
+          prevRow.branchCode.toUpperCase() === sc.branchCode.toUpperCase() &&
+          normalizeSection(prevRow.section) === normalizeSection(sc.section) &&
+          (prevRow.academicYear || "1st Year") === (sc.academicYear || "1st Year") &&
+          prevRow.semester === sc.semester &&
+          (archiveAll || (prevRow.batch || "ALL").toUpperCase() === scBatch)
+        );
+      });
+      if (!matchingScope) {
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: `Invalid prior version ${prevId}: does not belong to any exact scope affected by batch ${cleanBatchId}.`,
+        };
+      }
+      const archivedByBatch = (prevRow.timetableData as any)?._archivedByBatchId;
+      if (
+        batchRowSet.has(prevRow.id) ||
+        prevRow.isActive ||
+        (prevRow.status && prevRow.status !== "archived") ||
+        (archivedByBatch && archivedByBatch !== cleanBatchId)
+      ) {
+        return {
+          success: false,
+          archivedCount: 0,
+          restoredCount: 0,
+          error: `Invalid prior provenance for ${prevId}: was not archived by batch ${cleanBatchId}.`,
+        };
+      }
+      validatedRestoreIds.push(prevId);
+    }
+
+    // Full snapshot before mutating anything so failed mid-rollback restores 100% cleanly
+    const versionSnapshots = allVersionsNow.map((v) => ({
+      ...v,
+      timetableData: v.timetableData
+        ? JSON.parse(JSON.stringify(v.timetableData))
+        : v.timetableData,
+    }));
+    const batchSnapshot = serverAdminStore.getImportBatch(cleanBatchId)
+      ? { ...serverAdminStore.getImportBatch(cleanBatchId)! }
+      : { ...targetBatch };
+
+    let archivedCount = 0;
+    let restoredCount = 0;
+
+    try {
+      for (let i = 0; i < targetBatch.importedVersionIds.length; i++) {
+        if (
+          internalOptions?.simulateRollbackFailureAtIndex !== undefined &&
+          i === internalOptions.simulateRollbackFailureAtIndex
+        ) {
+          throw new Error(`Simulated rollback failure at index ${i}.`);
+        }
+        const id = targetBatch.importedVersionIds[i];
+        const existing = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === id);
+        if (existing) {
+          const td: any = { ...existing.timetableData };
+          if (td._importBatch) {
+            td._importBatch = { ...td._importBatch, status: "rolled_back" };
+          }
+          serverAdminStore.setPublishedTimetable({
+            ...existing,
+            isActive: false,
+            status: "archived",
+            timetableData: td,
+          });
+          archivedCount++;
+        }
+      }
+
+      for (const prevId of validatedRestoreIds) {
+        const existing = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === prevId);
+        if (existing) {
+          serverAdminStore.setPublishedTimetable({
+            ...existing,
+            isActive: true,
+            status: "active",
+          });
+          restoredCount++;
+        }
+      }
+
+      serverAdminStore.setImportBatch({ ...targetBatch, status: "rolled_back" });
+
+      return {
+        success: true,
+        archivedCount,
+        restoredCount,
+      };
+    } catch (err: any) {
+      // Restore full pre-rollback state
+      for (const snap of versionSnapshots) {
+        serverAdminStore.setPublishedTimetable(snap);
+      }
+      serverAdminStore.setImportBatch(batchSnapshot);
+      return {
+        success: false,
+        archivedCount: 0,
+        restoredCount: 0,
+        rolledBackOnError: true,
+        error: `Rollback failed cleanly and preserved previous state: ${err.message}`,
+      };
+    }
+  });
 }
 

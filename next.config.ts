@@ -4,7 +4,7 @@ const nextConfig: NextConfig = {
   /* config options here */
   cacheComponents: true,
   partialPrefetching: true,
-  serverExternalPackages: ["web-push"],
+  serverExternalPackages: ["web-push", "pdf-parse", "pdfjs-dist"],
   turbopack: {
     rules: {
       "*.css": {

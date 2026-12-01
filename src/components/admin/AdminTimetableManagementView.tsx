@@ -21,12 +21,16 @@ import {
   X,
   FileSpreadsheet,
   AlertCircle,
+  FileText,
+  RotateCcw,
 } from "lucide-react";
 import {
   UniversityTimetable,
   TimetableSlot,
   PublishedTimetableVersion,
+  PdfImportBatchRecord,
 } from "@/types";
+import UniversityPdfImportPanel from "@/components/admin/UniversityPdfImportPanel";
 import {
   getAllBranches,
   getSectionsForBranch,
@@ -80,6 +84,9 @@ export default function AdminTimetableManagementView({
   const [selectedVersionIds, setSelectedVersionIds] = useState<Set<string>>(new Set());
 
   // Upload Workflow State
+  const [uploadMode, setUploadMode] = useState<"excel" | "pdf">("excel");
+  const [pdfBatches, setPdfBatches] = useState<PdfImportBatchRecord[]>([]);
+  const [rollingBackBatchId, setRollingBackBatchId] = useState<string | null>(null);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [isParsingUpload, setIsParsingUpload] = useState(false);
   const [parsedPreview, setParsedPreview] = useState<UniversityTimetable | null>(null);
@@ -117,17 +124,61 @@ export default function AdminTimetableManagementView({
     setIsLoadingVersions(true);
     try {
       const token = getSessionToken();
-      const res = await fetch("/api/admin/timetable", {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const [verRes, batchRes] = await Promise.all([
+        fetch("/api/admin/timetable", { headers }),
+        fetch("/api/admin/timetable/publish-pdf", { headers }).catch(() => null),
+      ]);
+      const data = await verRes.json();
+      if (verRes.ok && data.success) {
         setPublishedVersions(data.versions || []);
+      }
+      if (batchRes && batchRes.ok) {
+        const batchData = await batchRes.json().catch(() => null);
+        if (batchData?.success) {
+          setPdfBatches(batchData.batches || []);
+        }
       }
     } catch (e) {
       console.error("Failed to fetch timetable versions:", e);
     } finally {
       setIsLoadingVersions(false);
+    }
+  };
+
+  const handleRollbackPdfBatch = async (batchId: string) => {
+    if (
+      !confirm(
+        "Roll back this entire University-Wide PDF import batch and restore prior active timetables?"
+      )
+    ) {
+      return;
+    }
+    setRollingBackBatchId(batchId);
+    try {
+      const token = getSessionToken();
+      const res = await fetch("/api/admin/timetable/publish-pdf", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ action: "rollback", batchId }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setUploadSuccessToast(
+          `Batch rolled back: archived ${data.archivedCount} imported schedule(s) and restored ${data.restoredCount} prior version(s).`
+        );
+        await fetchVersions();
+        onTimetableUpdated?.();
+      } else {
+        alert(data.error || "Failed to roll back PDF import batch.");
+      }
+    } catch (err: any) {
+      alert(err?.message || "Failed to roll back PDF import batch.");
+    } finally {
+      setRollingBackBatchId(null);
     }
   };
 
@@ -897,19 +948,78 @@ export default function AdminTimetableManagementView({
         </div>
       )}
 
-      {/* TAB 2: BULK SPREADSHEET UPLOAD & PREVIEW */}
+      {/* TAB 2: BULK SPREADSHEET UPLOAD & UNIVERSITY-WIDE PDF IMPORT */}
       {activeTab === "upload" && (
         <div className="bg-white dark:bg-zinc-900 rounded-3xl border border-zinc-200 dark:border-zinc-800 p-6 shadow-xs space-y-6">
-          <div>
-            <h3 className="text-sm font-bold text-zinc-900 dark:text-white flex items-center gap-2">
-              <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-              Upload Master Timetable Spreadsheet (.xlsx)
-            </h3>
-            <p className="text-xs text-zinc-500 mt-0.5">
-              Target Scope: <strong>{selectedYear}</strong> &bull; <strong>{selectedSemester}</strong> &bull;{" "}
-              <strong>{selectedBranch} {selectedSection}</strong>.
-            </p>
+          {/* Import Mode Switcher */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
+            <div>
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-white flex items-center gap-2">
+                {uploadMode === "excel" ? (
+                  <>
+                    <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                    Upload Master Timetable Spreadsheet (.xlsx)
+                  </>
+                ) : (
+                  <>
+                    <FileText className="w-4 h-4 text-indigo-600" />
+                    University-Wide PDF Import
+                  </>
+                )}
+              </h3>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                {uploadMode === "excel" ? (
+                  <>
+                    Target Scope: <strong>{selectedYear}</strong> &bull;{" "}
+                    <strong>{selectedSemester}</strong> &bull;{" "}
+                    <strong>
+                      {selectedBranch} {selectedSection}
+                    </strong>
+                    .
+                  </>
+                ) : (
+                  "Auto-detects Years, Semesters, Branches, Sections, Batches & Faculty across multi-page university PDFs."
+                )}
+              </p>
+            </div>
+
+            <div className="inline-flex items-center gap-1.5 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-2xl self-start">
+              <button
+                type="button"
+                onClick={() => setUploadMode("excel")}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  uploadMode === "excel"
+                    ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                Spreadsheet (.xlsx)
+              </button>
+              <button
+                type="button"
+                onClick={() => setUploadMode("pdf")}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  uploadMode === "pdf"
+                    ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-xs"
+                    : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                University-Wide PDF Import
+              </button>
+            </div>
           </div>
+
+          {uploadMode === "pdf" ? (
+            <UniversityPdfImportPanel
+              onPublishSuccess={() => {
+                fetchVersions();
+                onTimetableUpdated?.();
+              }}
+            />
+          ) : (
+            <div className="space-y-6">
 
           {uploadError && (
             <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-2xl text-xs text-rose-700 dark:text-rose-300 font-medium flex items-center gap-2">
@@ -1042,6 +1152,8 @@ export default function AdminTimetableManagementView({
                   </tbody>
                 </table>
               </div>
+            </div>
+          )}
             </div>
           )}
         </div>
@@ -1224,6 +1336,81 @@ export default function AdminTimetableManagementView({
               </tbody>
             </table>
           </div>
+
+          {/* Traceable University-Wide PDF Import Batches & 1-Click Rollback */}
+          {pdfBatches.length > 0 && (
+            <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+              <div>
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-zinc-800 dark:text-zinc-200 flex items-center gap-2">
+                  <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                  University-Wide PDF Import Batches ({pdfBatches.length})
+                </h4>
+                <p className="text-[11px] text-zinc-500">
+                  Traceable multi-scope PDF publications with atomic 1-click batch rollback to previous active timetables.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {pdfBatches.map((batch) => (
+                  <div
+                    key={batch.batchId}
+                    className="p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-950/50 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-extrabold text-zinc-900 dark:text-white">
+                          {batch.fileName}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            batch.status === "active"
+                              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              : batch.status === "rolled_back"
+                              ? "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                              : "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                          }`}
+                        >
+                          {batch.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        {batch.totalSchedulesImported} scope(s) •{" "}
+                        {new Date(batch.importedAt).toLocaleString()} • Batch ID:{" "}
+                        <code className="font-mono">{batch.batchId.slice(0, 8)}</code>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {batch.scopesAffected.slice(0, 8).map((sc) => (
+                          <span
+                            key={sc.versionId}
+                            className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-[10px] font-semibold text-zinc-700 dark:text-zinc-300"
+                          >
+                            {sc.branchCode} {sc.section} ({sc.academicYear})
+                          </span>
+                        ))}
+                        {batch.scopesAffected.length > 8 && (
+                          <span className="text-[10px] text-zinc-400 self-center">
+                            +{batch.scopesAffected.length - 8} more
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {batch.status !== "rolled_back" && (
+                      <button
+                        type="button"
+                        disabled={rollingBackBatchId === batch.batchId}
+                        onClick={() => handleRollbackPdfBatch(batch.batchId)}
+                        className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        {rollingBackBatchId === batch.batchId ? "Rolling Back..." : "Rollback Batch"}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
