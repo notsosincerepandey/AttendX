@@ -45,6 +45,7 @@ import {
   DELETE as uploadPdfInitDelete,
 } from "../src/app/api/admin/timetable/upload-pdf/init/route";
 import { setTestPdfStorageBackendForTesting } from "../src/lib/pdfStorageServer";
+import { ensureNodePdfGeometryGlobals } from "../src/lib/pdfNodePolyfills";
 import {
   GET as publishPdfRouteGet,
   POST as publishPdfRoutePost,
@@ -1669,6 +1670,67 @@ async function runTests() {
     assert.equal(smallStreamRes.status, 200);
     const ndjsonText = await smallStreamRes.text();
     assert.ok(ndjsonText.includes('"type":"complete"') && ndjsonText.includes('"success":true'), "NDJSON stream returns complete preview");
+
+    // 8. Verify Node DOMMatrix W3C geometry polyfill & 5.98 MB PDF via streaming storage upload
+    const savedDomMatrix = (globalThis as any).DOMMatrix;
+    delete (globalThis as any).DOMMatrix;
+    await ensureNodePdfGeometryGlobals();
+    assert.equal(typeof (globalThis as any).DOMMatrix, "function", "ensureNodePdfGeometryGlobals must define DOMMatrix");
+    const polyMatrix = new (globalThis as any).DOMMatrix([2, 0, 0, -2, 10, 500])
+      .preMultiplySelf(new (globalThis as any).DOMMatrix([1, 0, 0, 1, 5, 10]))
+      .translate(3, 4)
+      .scale(2, -1);
+    assert.deepEqual(
+      [polyMatrix.a, polyMatrix.b, polyMatrix.c, polyMatrix.d, polyMatrix.e, polyMatrix.f],
+      [4, 0, 0, 2, 21, 502],
+      "Polyfilled DOMMatrix must execute exact W3C 2D affine transforms"
+    );
+    if (savedDomMatrix) (globalThis as any).DOMMatrix = savedDomMatrix;
+
+    const target598Bytes = Math.round(5.98 * 1024 * 1024);
+    const pad598 = Buffer.from(`\n% ${"P".repeat(Math.max(0, target598Bytes - wedMissingPdf.length))}\n`);
+    const pdf598 = Buffer.concat([wedMissingPdf, pad598]);
+    assert.ok(pdf598.length >= target598Bytes, "5.98 MB PDF fixture must be ~5.98 MB");
+
+    const init598Res = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          fileName: "University_5_98MB.pdf",
+          fileSizeBytes: pdf598.length,
+          contentType: "application/pdf",
+        }),
+      })
+    );
+    assert.equal(init598Res.status, 200);
+    const init598Json: any = await init598Res.json();
+    fakeObjects.set(init598Json.path, pdf598);
+
+    const stream598Res = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf?stream=true", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: init598Json.path,
+          uploadTicket: init598Json.uploadTicket,
+          fileName: "University_5_98MB.pdf",
+        }),
+      })
+    );
+    assert.equal(stream598Res.status, 200);
+    const lines598 = (await stream598Res.text()).trim().split("\n").map((l) => JSON.parse(l));
+    const done598 = lines598.find((e) => e.type === "complete");
+    assert.ok(done598?.success && done598.preview.timetables.length === 1, "5.98 MB PDF extracted cleanly");
+    const slot598 = done598.preview.timetables[0].slots[0];
+    assert.ok(
+      slot598?.boundingBox &&
+        slot598.boundingBox.x >= 0 &&
+        slot598.boundingBox.y >= 0 &&
+        slot598.boundingBox.width > 0 &&
+        slot598.boundingBox.height > 0,
+      "5.98 MB PDF preserves normalized boundingBox coordinates"
+    );
     assert.equal(fakeObjects.size, 0, "No orphan objects remain in storage after test suite");
     console.log("  PASS: Signed storage upload (<4 MB & >4 MB), auth guards, malformed/tamper blocking, abort cleanup & retry");
   } finally {

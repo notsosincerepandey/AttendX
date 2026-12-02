@@ -25,6 +25,7 @@ import {
   normalizeAcademicYear,
   normalizeBranchCode,
 } from "@/lib/studentImportTypes";
+import { ensureNodePdfGeometryGlobals } from "@/lib/pdfNodePolyfills";
 
 export const STANDARD_DAYS = [
   "Monday",
@@ -192,17 +193,41 @@ function isColoredCellFill(hex: string): boolean {
   return c !== "#000000" && c !== "#ffffff" && c !== "#fff" && c !== "#000" && c.startsWith("#");
 }
 
+let cachedPdfJsPromise: Promise<any> | null = null;
+
 async function loadPdfJs() {
-  const pdfjsLib: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  try {
-    const workerPath = path.resolve(process.cwd(), "node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs");
-    if (pdfjsLib.GlobalWorkerOptions) {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(workerPath).href;
-    }
-  } catch {
-    // Fallback cleanly if workerSrc is already configured or disabled
+  if (!cachedPdfJsPromise) {
+    cachedPdfJsPromise = (async () => {
+      // Ensure spec-compliant DOMMatrix/DOMPoint/DOMRect globals exist in Node before pdf.mjs evaluates SCALE_MATRIX
+      await ensureNodePdfGeometryGlobals();
+
+      const pdfjsLib: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+      try {
+        // Preload worker module explicitly so serverless file tracers bundle it and PDF.js uses main-thread fake worker cleanly
+        const workerMod: any = await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
+        if (workerMod?.WorkerMessageHandler && !(globalThis as any).pdfjsWorker) {
+          (globalThis as any).pdfjsWorker = workerMod;
+        }
+      } catch {
+        // Fall back to workerSrc file resolution below
+      }
+
+      try {
+        const workerPath = path.resolve(process.cwd(), "node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs");
+        if (pdfjsLib.GlobalWorkerOptions) {
+          pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(workerPath).href;
+        }
+      } catch {
+        // Fallback cleanly if workerSrc is already configured or disabled
+      }
+      return pdfjsLib;
+    })();
   }
-  return pdfjsLib;
+
+  return cachedPdfJsPromise.catch((err) => {
+    cachedPdfJsPromise = null;
+    throw err;
+  });
 }
 
 async function extractPageFeatures(
