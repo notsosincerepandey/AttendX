@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   FileText,
   Upload,
@@ -33,6 +33,13 @@ import {
 import { VALID_ACADEMIC_YEARS, VALID_BRANCHES, normalizeAcademicYear } from "@/lib/studentImportTypes";
 import { getBranchFullName, normalizeSection } from "@/data/extractedTimetables";
 import { getSessionToken } from "@/lib/auth";
+import {
+  MAX_DIRECT_MULTIPART_PDF_BYTES,
+  formatPdfLimitLabel,
+  getMaxTimetablePdfBytes,
+  hasPdfMagicHeaderBytes,
+  isValidPdfFileMetadata,
+} from "@/lib/pdfUploadConfig";
 import PdfPagePreviewCanvas from "@/components/admin/PdfPagePreviewCanvas";
 
 interface LiveProgressState {
@@ -98,55 +105,322 @@ export default function UniversityPdfImportPanel({
   const [confirmPublish, setConfirmPublish] = useState(false);
   const [publishedBatch, setPublishedBatch] = useState<PdfImportBatchRecord | null>(null);
 
-  const handleSelectFile = (selected: File | null) => {
+  // Direct Storage upload limit, progress, retry & cancellation state
+  const [maxUploadBytes, setMaxUploadBytes] = useState<number>(() => getMaxTimetablePdfBytes());
+  const [uploadProgress, setUploadProgress] = useState<{
+    loadedBytes: number;
+    totalBytes: number;
+    percent: number;
+  } | null>(null);
+  const [canRetryUpload, setCanRetryUpload] = useState(false);
+
+  const uploadInFlightRef = useRef(false);
+  const activeXhrRef = useRef<XMLHttpRequest | null>(null);
+  const activeAbortCtrlRef = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
+  const pendingUploadRef = useRef<{ storagePath: string; uploadTicket: string } | null>(null);
+
+  const configuredLimitLabel = useMemo(
+    () => formatPdfLimitLabel(maxUploadBytes),
+    [maxUploadBytes]
+  );
+
+  useEffect(() => {
+    let active = true;
+    const token = getSessionToken();
+    if (!token) return;
+
+    fetch("/api/admin/timetable/upload-pdf/init", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.success) return;
+        const serverLimit = data.directStorageEnabled
+          ? Number(data.maxStorageBytes)
+          : Number(data.maxDirectBytes || MAX_DIRECT_MULTIPART_PDF_BYTES);
+        if (Number.isFinite(serverLimit) && serverLimit > 0) {
+          setMaxUploadBytes(serverLimit);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const cleanupPendingStorageUpload = async (
+    pending: { storagePath: string; uploadTicket: string } | null,
+    token: string | null
+  ) => {
+    if (!pending || !token) return;
+    await fetch("/api/admin/timetable/upload-pdf/init", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(pending),
+    }).catch(() => undefined);
+  };
+
+  const uploadToSignedUrlWithProgress = (
+    signedUrl: string,
+    file: File,
+    onProgress: (loadedBytes: number, totalBytes: number) => void
+  ): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeXhrRef.current = xhr;
+
+      const formData = new FormData();
+      formData.append("cacheControl", "3600");
+      formData.append("", file);
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          onProgress(evt.loaded, evt.total);
+        }
+      };
+
+      xhr.onload = () => {
+        activeXhrRef.current = null;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(file.size, file.size);
+          resolve();
+          return;
+        }
+        let message = `Direct storage upload failed with status ${xhr.status}`;
+        try {
+          const parsed = JSON.parse(xhr.responseText || "{}");
+          if (parsed?.message || parsed?.error) {
+            message = parsed.message || parsed.error;
+          }
+        } catch {
+          // Keep status message fallback
+        }
+        reject(new Error(message));
+      };
+
+      xhr.onerror = () => {
+        activeXhrRef.current = null;
+        reject(new Error("Network error while uploading PDF to storage. You can retry without reselecting."));
+      };
+
+      xhr.onabort = () => {
+        activeXhrRef.current = null;
+        reject(new Error("Upload cancelled."));
+      };
+
+      xhr.open("PUT", signedUrl, true);
+      xhr.setRequestHeader("x-upsert", "false");
+      xhr.send(formData);
+    });
+  };
+
+  const handleSelectFile = async (selected: File | null) => {
+    if (uploadInFlightRef.current || stage === "processing") return;
     setErrorMsg(null);
+    setCanRetryUpload(false);
+    setUploadProgress(null);
+
     if (!selected) {
       setPdfFile(null);
       return;
     }
-    if (!selected.name.toLowerCase().endsWith(".pdf") && selected.type !== "application/pdf") {
+    if (!isValidPdfFileMetadata(selected.name, selected.type)) {
       setErrorMsg("Please select a valid PDF (.pdf) university timetable file.");
       return;
     }
-    if (selected.size > 4 * 1024 * 1024) {
-      setErrorMsg("Selected PDF exceeds the 4 MB serverless upload limit.");
+    if (selected.size === 0) {
+      setErrorMsg("The selected PDF file is empty.");
       return;
     }
+    if (selected.size > maxUploadBytes) {
+      setErrorMsg(`Selected PDF exceeds the ${configuredLimitLabel} upload limit.`);
+      return;
+    }
+
+    try {
+      const headerSlice = await selected.slice(0, 5).arrayBuffer();
+      if (!hasPdfMagicHeaderBytes(new Uint8Array(headerSlice))) {
+        setErrorMsg("Invalid PDF file: file header does not start with %PDF-.");
+        return;
+      }
+    } catch {
+      setErrorMsg("Unable to read selected PDF header. Please try selecting the file again.");
+      return;
+    }
+
     setPdfFile(selected);
   };
 
+  const handleCancelProcessing = async () => {
+    userCancelledRef.current = true;
+    activeXhrRef.current?.abort();
+    activeAbortCtrlRef.current?.abort();
+    const token = getSessionToken();
+    const pending = pendingUploadRef.current;
+    pendingUploadRef.current = null;
+    await cleanupPendingStorageUpload(pending, token);
+  };
+
   const handleExtractPdf = async () => {
-    if (!pdfFile) return;
+    if (!pdfFile || uploadInFlightRef.current || stage === "processing") return;
+
+    uploadInFlightRef.current = true;
+    userCancelledRef.current = false;
+    pendingUploadRef.current = null;
     setErrorMsg(null);
+    setCanRetryUpload(false);
     setStage("processing");
     setConfirmPublish(false);
     setPublishedBatch(null);
     setHighlightBox(null);
+    setUploadProgress({ loadedBytes: 0, totalBytes: pdfFile.size, percent: 0 });
     setProgress({
-      stage: "uploading",
+      stage: "authorizing",
       totalPages: 0,
       pagesProcessed: 0,
       timetablesDetected: 0,
       entriesExtracted: 0,
       pagesRequiringManualReview: 0,
-      message: "Uploading university PDF and initializing vector grid extractor...",
+      message: "Authorizing secure administrator upload session...",
     });
 
-    try {
-      const formData = new FormData();
-      formData.append("file", pdfFile);
-      formData.append("session", defaultSession);
-      const token = getSessionToken();
+    const token = getSessionToken();
+    const abortCtrl = new AbortController();
+    activeAbortCtrlRef.current = abortCtrl;
 
-      const res = await fetch("/api/admin/timetable/upload-pdf?stream=true", {
+    try {
+      if (!token) {
+        throw new Error("Administrator session missing. Please sign in again.");
+      }
+
+      // 1. Initialize direct upload via tiny JSON control call
+      const initRes = await fetch("/api/admin/timetable/upload-pdf/init", {
         method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: formData,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileName: pdfFile.name,
+          fileSizeBytes: pdfFile.size,
+          contentType: pdfFile.type || "application/pdf",
+        }),
+        signal: abortCtrl.signal,
       });
+
+      const initData = await initRes.json().catch(() => ({}));
+      if (!initRes.ok || !initData.success) {
+        throw new Error(initData.error || `Failed to authorize PDF upload (${initRes.status}).`);
+      }
+
+      let res: Response;
+
+      if (initData.mode === "signed-storage" && initData.signedUrl) {
+        const pending = {
+          storagePath: String(initData.path),
+          uploadTicket: String(initData.uploadTicket),
+        };
+        pendingUploadRef.current = pending;
+
+        setProgress((prev) => ({
+          ...(prev || {
+            totalPages: 0,
+            pagesProcessed: 0,
+            timetablesDetected: 0,
+            entriesExtracted: 0,
+            pagesRequiringManualReview: 0,
+          }),
+          stage: "uploading",
+          message: `Uploading ${(pdfFile.size / (1024 * 1024)).toFixed(2)} MB PDF directly to encrypted private storage...`,
+        }));
+
+        try {
+          await uploadToSignedUrlWithProgress(
+            initData.signedUrl,
+            pdfFile,
+            (loadedBytes, totalBytes) => {
+              const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+              setUploadProgress({ loadedBytes, totalBytes, percent });
+            }
+          );
+        } catch (uploadErr) {
+          // Immediately clean up aborted/partial upload target
+          pendingUploadRef.current = null;
+          await cleanupPendingStorageUpload(pending, token);
+          throw uploadErr;
+        }
+
+        if (userCancelledRef.current) {
+          pendingUploadRef.current = null;
+          await cleanupPendingStorageUpload(pending, token);
+          throw new Error("Upload cancelled.");
+        }
+
+        setUploadProgress({ loadedBytes: pdfFile.size, totalBytes: pdfFile.size, percent: 100 });
+        setProgress((prev) => ({
+          ...(prev || {
+            totalPages: 0,
+            pagesProcessed: 0,
+            timetablesDetected: 0,
+            entriesExtracted: 0,
+            pagesRequiringManualReview: 0,
+          }),
+          stage: "analyzing",
+          message: "Upload complete. Running visual grid extractor on stored PDF...",
+        }));
+
+        // 2. Trigger server processing using lightweight storage reference (no PDF body sent)
+        res = await fetch("/api/admin/timetable/upload-pdf?stream=true", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            storagePath: pending.storagePath,
+            uploadTicket: pending.uploadTicket,
+            fileName: pdfFile.name,
+            session: defaultSession,
+          }),
+          signal: abortCtrl.signal,
+        });
+
+        pendingUploadRef.current = null;
+      } else {
+        // Non-production offline fallback for <= 4 MB files when Supabase Storage isn't configured
+        setProgress((prev) => ({
+          ...(prev || {
+            totalPages: 0,
+            pagesProcessed: 0,
+            timetablesDetected: 0,
+            entriesExtracted: 0,
+            pagesRequiringManualReview: 0,
+          }),
+          stage: "uploading",
+          message: "Uploading university PDF and initializing visual grid extractor...",
+        }));
+
+        const formData = new FormData();
+        formData.append("file", pdfFile);
+        formData.append("session", defaultSession);
+
+        res = await fetch("/api/admin/timetable/upload-pdf?stream=true", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+          signal: abortCtrl.signal,
+        });
+      }
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `PDF upload failed with status ${res.status}`);
+        throw new Error(errJson.error || `PDF processing failed with status ${res.status}`);
       }
 
       const contentType = res.headers.get("content-type") || "";
@@ -203,8 +477,21 @@ export default function UniversityPdfImportPanel({
       }
       setStage("review");
     } catch (err: any) {
-      setErrorMsg(err?.message || "Failed to process university timetable PDF.");
+      if (pendingUploadRef.current) {
+        const orphaned = pendingUploadRef.current;
+        pendingUploadRef.current = null;
+        await cleanupPendingStorageUpload(orphaned, token);
+      }
+      const message = userCancelledRef.current
+        ? "Upload cancelled. Your selected PDF is still attached — click Retry when ready."
+        : err?.message || "Failed to process university timetable PDF.";
+      setErrorMsg(message);
+      setCanRetryUpload(Boolean(pdfFile));
       setStage("upload");
+    } finally {
+      uploadInFlightRef.current = false;
+      activeXhrRef.current = null;
+      activeAbortCtrlRef.current = null;
     }
   };
 
@@ -551,8 +838,9 @@ export default function UniversityPdfImportPanel({
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
+              if (uploadInFlightRef.current) return;
               const dropped = e.dataTransfer.files?.[0] || null;
-              handleSelectFile(dropped);
+              void handleSelectFile(dropped);
             }}
             className="border-2 border-dashed border-indigo-300 dark:border-indigo-800 hover:border-indigo-500 transition-colors rounded-3xl p-8 text-center bg-zinc-50/60 dark:bg-zinc-950/40"
           >
@@ -562,8 +850,8 @@ export default function UniversityPdfImportPanel({
             </p>
             <p className="text-xs text-zinc-500 mt-1">
               {pdfFile
-                ? `${(pdfFile.size / (1024 * 1024)).toFixed(2)} MB PDF ready for visual grid analysis`
-                : "Supports multi-page visual grids, colored/merged cells, transposed layouts & tables (up to 4 MB)"}
+                ? `${(pdfFile.size / (1024 * 1024)).toFixed(2)} MB PDF ready for direct upload & visual grid analysis (max ${configuredLimitLabel})`
+                : `Supports multi-page visual grids, colored/merged cells, transposed layouts & tables (up to ${configuredLimitLabel} via direct encrypted upload)`}
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
@@ -573,18 +861,25 @@ export default function UniversityPdfImportPanel({
                   type="file"
                   accept=".pdf,application/pdf"
                   className="hidden"
-                  onChange={(e) => handleSelectFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    void handleSelectFile(e.target.files?.[0] || null);
+                  }}
                 />
               </label>
 
               {pdfFile && (
                 <button
                   type="button"
+                  disabled={uploadInFlightRef.current || publishing}
                   onClick={handleExtractPdf}
-                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
+                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  Extract & Analyze University PDF
+                  {canRetryUpload ? (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  {canRetryUpload ? "Retry Upload & Extract" : "Extract & Analyze University PDF"}
                 </button>
               )}
             </div>
@@ -592,24 +887,41 @@ export default function UniversityPdfImportPanel({
         </div>
       )}
 
-      {/* STAGE 2: STREAMING PROGRESS */}
+      {/* STAGE 2: DIRECT UPLOAD & STREAMING EXTRACTION PROGRESS */}
       {stage === "processing" && progress && (
         <div className="rounded-3xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20 p-6 space-y-5">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-3">
-              <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+              <Loader2 className="w-6 h-6 text-indigo-600 animate-spin shrink-0" />
               <div>
                 <h4 className="text-sm font-bold text-zinc-900 dark:text-white">
-                  Analyzing University Timetable PDF...
+                  {progress.stage === "authorizing"
+                    ? "Authorizing Direct PDF Upload..."
+                    : progress.stage === "uploading"
+                    ? "Uploading University Timetable PDF..."
+                    : "Analyzing University Timetable PDF..."}
                 </h4>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400">{progress.message}</p>
               </div>
             </div>
-            <span className="text-xs font-mono font-bold text-indigo-700 dark:text-indigo-300">
-              {progress.totalPages > 0
-                ? `${Math.round((progress.pagesProcessed / progress.totalPages) * 100)}%`
-                : "Starting"}
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                {progress.stage === "uploading" && uploadProgress
+                  ? `${uploadProgress.percent}% (${(uploadProgress.loadedBytes / (1024 * 1024)).toFixed(2)} / ${(uploadProgress.totalBytes / (1024 * 1024)).toFixed(2)} MB)`
+                  : progress.totalPages > 0
+                  ? `${Math.round((progress.pagesProcessed / progress.totalPages) * 100)}%`
+                  : progress.stage === "analyzing"
+                  ? "Starting extractor..."
+                  : "Authorizing"}
+              </span>
+              <button
+                type="button"
+                onClick={handleCancelProcessing}
+                className="px-2.5 py-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
           </div>
 
           <div className="w-full h-2.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
@@ -617,9 +929,11 @@ export default function UniversityPdfImportPanel({
               className="h-full bg-indigo-600 transition-all duration-300"
               style={{
                 width:
-                  progress.totalPages > 0
+                  progress.stage === "uploading" && uploadProgress
+                    ? `${Math.max(4, uploadProgress.percent)}%`
+                    : progress.totalPages > 0
                     ? `${Math.min(100, Math.round((progress.pagesProcessed / progress.totalPages) * 100))}%`
-                    : "10%",
+                    : "15%",
               }}
             />
           </div>
@@ -650,9 +964,21 @@ export default function UniversityPdfImportPanel({
       )}
 
       {errorMsg && (
-        <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex items-center gap-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
-          <XCircle className="w-4 h-4 shrink-0" />
-          <span>{errorMsg}</span>
+        <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex items-center justify-between gap-3 flex-wrap text-xs font-semibold text-rose-700 dark:text-rose-300">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <XCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          {canRetryUpload && pdfFile && stage === "upload" && (
+            <button
+              type="button"
+              onClick={handleExtractPdf}
+              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Retry Upload
+            </button>
+          )}
         </div>
       )}
 
@@ -694,6 +1020,9 @@ export default function UniversityPdfImportPanel({
                   setStage("upload");
                   setPreview(null);
                   setConfirmPublish(false);
+                  setCanRetryUpload(false);
+                  setUploadProgress(null);
+                  setErrorMsg(null);
                 }}
                 className="px-3 py-1.5 rounded-xl bg-zinc-200/70 dark:bg-zinc-800 text-xs font-bold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-300/70 cursor-pointer"
               >
@@ -1526,6 +1855,9 @@ export default function UniversityPdfImportPanel({
               setPdfFile(null);
               setPreview(null);
               setPublishedBatch(null);
+              setCanRetryUpload(false);
+              setUploadProgress(null);
+              setErrorMsg(null);
             }}
             className="px-4 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs font-bold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 cursor-pointer"
           >

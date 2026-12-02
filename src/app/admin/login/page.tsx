@@ -19,7 +19,7 @@ import {
   ShieldCheck,
   Check,
 } from "lucide-react";
-import { getCurrentUser, setCurrentUser, setSessionToken } from "@/lib/auth";
+import { getCurrentUser, getSessionToken, setCurrentUser, setSessionToken } from "@/lib/auth";
 
 export default function AdminLoginPage() {
   const router = useRouter();
@@ -48,12 +48,39 @@ export default function AdminLoginPage() {
   const [setupErrorMsg, setSetupErrorMsg] = useState("");
   const [setupSuccessMsg, setSetupSuccessMsg] = useState("");
 
-  // If already authenticated as administrator, automatically redirect to /admin
+  // Only redirect to /admin when stored admin metadata, bearer token, AND server verification all pass
   useEffect(() => {
-    const user = getCurrentUser();
-    if (user && user.role === "admin") {
-      router.replace("/admin");
+    let cancelled = false;
+
+    async function verifyExistingAdminSession() {
+      const user = getCurrentUser();
+      const token = getSessionToken();
+      if (!user || user.role !== "admin" || !token) {
+        return;
+      }
+
+      try {
+        const res = await fetch("/api/admin/auth/verify", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cancelled) return;
+
+        if (res.ok) {
+          router.replace("/admin");
+        } else if (res.status === 401 || res.status === 403) {
+          setCurrentUser(null);
+          setSessionToken(null);
+        }
+      } catch {
+        // Network error: remain safely on the login form without redirecting or altering local state
+      }
     }
+
+    verifyExistingAdminSession();
+
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   // Detect whether initial setup has been completed

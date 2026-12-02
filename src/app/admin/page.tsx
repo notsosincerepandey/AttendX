@@ -8,7 +8,7 @@ import {
   getSectionsForBranch,
   getAllBranches,
 } from "@/data/extractedTimetables";
-import { getCurrentUser, getSessionToken } from "@/lib/auth";
+import { getCurrentUser, getSessionToken, setCurrentUser, setSessionToken } from "@/lib/auth";
 import { UserAccount, StudentDirectoryItem } from "@/types";
 import AdminSidebar, { AdminTab } from "@/components/admin/AdminSidebar";
 import AdminTopBar from "@/components/admin/AdminTopBar";
@@ -33,8 +33,10 @@ import {
 
 export default function AdminPanelPage() {
   const router = useRouter();
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [currentUser, setCurrentUserState] = useState<UserAccount | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verifyAttempt, setVerifyAttempt] = useState(0);
   const [currentTab, setCurrentTab] = useState<AdminTab>("overview");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
@@ -196,58 +198,89 @@ export default function AdminPanelPage() {
   };
 
   useEffect(() => {
-    const user = getCurrentUser();
-    const token = getSessionToken();
+    let cancelled = false;
 
-    if (!user || !token) {
-      router.replace("/admin/login");
-      return;
-    }
+    async function verifyAndInitializeAdmin() {
+      setVerifyError(null);
+      const user = getCurrentUser();
+      const token = getSessionToken();
 
-    if (user.role !== "admin") {
-      router.replace("/");
-      return;
-    }
+      if (!user || !token) {
+        router.replace("/admin/login");
+        return;
+      }
 
-    setCurrentUser(user);
+      if (user.role !== "admin") {
+        router.replace("/");
+        return;
+      }
 
-    // Read initial tab from URL if present
-    if (typeof window !== "undefined") {
-      const urlParams = new URLSearchParams(window.location.search);
-      const urlTab = urlParams.get("tab") as AdminTab;
-      if (
-        urlTab &&
-        [
-          "overview",
-          "students",
-          "crs",
-          "timetables",
-          "classes",
-          "announcements",
-          "polls",
-          "cancellations",
-          "settings",
-        ].includes(urlTab)
-      ) {
-        setCurrentTab(urlTab);
+      // Read initial tab from URL if present
+      if (typeof window !== "undefined") {
+        const urlParams = new URLSearchParams(window.location.search);
+        const urlTab = urlParams.get("tab") as AdminTab;
+        if (
+          urlTab &&
+          [
+            "overview",
+            "students",
+            "crs",
+            "timetables",
+            "classes",
+            "announcements",
+            "polls",
+            "cancellations",
+            "settings",
+          ].includes(urlTab)
+        ) {
+          setCurrentTab(urlTab);
+        }
+      }
+
+      try {
+        const res = await fetch("/api/admin/auth/verify", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cancelled) return;
+
+        if (res.status === 401 || res.status === 403) {
+          setCurrentUser(null);
+          setSessionToken(null);
+          router.replace("/admin/login");
+          return;
+        }
+
+        if (!res.ok) {
+          setVerifyError(
+            `Administrator verification service returned HTTP ${res.status}. Please retry.`
+          );
+          return;
+        }
+
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+
+        const verifiedUser: UserAccount =
+          data?.user && data.user.role === "admin" ? data.user : user;
+        setCurrentUser(verifiedUser);
+        setCurrentUserState(verifiedUser);
+        setIsLoaded(true);
+        fetchStats();
+      } catch {
+        if (cancelled) return;
+        // Network error: keep stored session intact and avoid redirect ping-pong
+        setVerifyError(
+          "Unable to reach administrator verification service. Check your connection and retry."
+        );
       }
     }
 
-    setIsLoaded(true);
+    verifyAndInitializeAdmin();
 
-    // Verify session authoritatively on server
-    fetch("/api/admin/auth/verify", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => {
-        if (!res.ok) {
-          router.replace("/admin/login");
-        }
-      })
-      .catch(() => {});
-
-    fetchStats();
-  }, [router]);
+    return () => {
+      cancelled = true;
+    };
+  }, [router, verifyAttempt]);
 
   useEffect(() => {
     if (isLoaded && currentUser?.role === "admin") {
@@ -384,6 +417,42 @@ export default function AdminPanelPage() {
   };
 
   if (!isLoaded || !currentUser) {
+    if (verifyError) {
+      return (
+        <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4">
+          <div className="max-w-md w-full p-6 rounded-2xl bg-zinc-900 border border-zinc-800 text-center space-y-4">
+            <AlertCircle className="w-8 h-8 text-amber-400 mx-auto" />
+            <div className="space-y-1">
+              <h2 className="text-sm font-bold text-white">
+                Session Verification Paused
+              </h2>
+              <p className="text-xs text-zinc-400">{verifyError}</p>
+            </div>
+            <div className="flex items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setVerifyAttempt((n) => n + 1)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white cursor-pointer"
+              >
+                Retry Verification
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentUser(null);
+                  setSessionToken(null);
+                  router.replace("/admin/login");
+                }}
+                className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 cursor-pointer"
+              >
+                Back to Admin Login
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen bg-zinc-950 flex items-center justify-center">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-500"></div>

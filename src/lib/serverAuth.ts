@@ -442,8 +442,11 @@ export async function authenticateCredentials(
           status: "ACTIVE",
         };
 
-        // Prefer genuine Supabase Auth JWT access token; fallback to cryptographic HMAC token for offline sessions
-        const sessionToken = authResult.session?.access_token || createServerSessionToken(userObj);
+        // Option A: Issue HMAC-signed AttendX session token (7-day expiry) after Supabase Auth validates credentials
+        const sessionToken = createServerSessionToken({
+          ...userObj,
+          id: authResult.user.id,
+        });
 
         return {
           success: true,

@@ -40,6 +40,12 @@ import { parseExcelTimetable } from "../src/lib/timetableImportParser";
 import { createServerSessionToken, seedUserForTesting } from "../src/lib/serverAuth";
 import { POST as uploadPdfRoutePost } from "../src/app/api/admin/timetable/upload-pdf/route";
 import {
+  GET as uploadPdfInitGet,
+  POST as uploadPdfInitPost,
+  DELETE as uploadPdfInitDelete,
+} from "../src/app/api/admin/timetable/upload-pdf/init/route";
+import { setTestPdfStorageBackendForTesting } from "../src/lib/pdfStorageServer";
+import {
   GET as publishPdfRouteGet,
   POST as publishPdfRoutePost,
   PUT as publishPdfRoutePut,
@@ -1424,6 +1430,250 @@ async function runTests() {
     "Superseding ALL version must remain active"
   );
   console.log("  PASS: Rollback scope/batch isolation, tampered ID rejection, ALL/P1/P2 coexistence & superseded protection");
+
+  // -------------------------------------------------------------------------
+  // TEST 2H: Signed Direct Storage PDF Upload (>4 MB, <4 MB, Security, Abort Cleanup & Retry)
+  // -------------------------------------------------------------------------
+  const fakeObjects = new Map<string, Buffer>();
+  fakeObjects.set(`imports/${ADMIN_USER.id}/${Date.now() - 3 * 60 * 60 * 1000}-stale.pdf`, Buffer.from("%PDF-1.4\nstale"));
+  let bucketCreatedPrivate = false;
+
+  setTestPdfStorageBackendForTesting({
+    async ensurePrivateBucket(maxBytes) {
+      assert.ok(maxBytes >= 50 * 1024 * 1024, "Configured bucket limit should be >= 50 MB");
+      bucketCreatedPrivate = true;
+    },
+    async createSignedUploadUrl(objectPath) {
+      return {
+        signedUrl: `https://example.supabase.co/storage/v1/object/upload/sign/timetable-imports/${objectPath}?token=test-token`,
+        token: "test-token",
+        path: objectPath,
+      };
+    },
+    async downloadPdfBuffer(objectPath) {
+      const buf = fakeObjects.get(objectPath);
+      if (!buf) throw new Error("Object not found in storage");
+      return buf;
+    },
+    async removeObjects(paths) {
+      for (const p of paths) fakeObjects.delete(p);
+    },
+    async cleanupStaleTempObjects(maxAgeMs) {
+      let cleaned = 0;
+      const cutoff = Date.now() - maxAgeMs;
+      for (const key of Array.from(fakeObjects.keys())) {
+        const m = key.match(/\/(\d{13})-/);
+        if (m && Number(m[1]) < cutoff) {
+          fakeObjects.delete(key);
+          cleaned++;
+        }
+      }
+      return cleaned;
+    },
+  });
+
+  try {
+    // 1. Unauthenticated / non-admin blocked from GET/POST/DELETE init and JSON storage processing
+    const unauthInit = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName: "uni.pdf", fileSizeBytes: 5 * 1024 * 1024, contentType: "application/pdf" }),
+      })
+    );
+    assert.equal(unauthInit.status, 401, "Unauthenticated upload init must return 401");
+
+    const studentInit = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${studentToken}` },
+        body: JSON.stringify({ fileName: "uni.pdf", fileSizeBytes: 5 * 1024 * 1024, contentType: "application/pdf" }),
+      })
+    );
+    assert.equal(studentInit.status, 403, "Non-admin upload init must return 403");
+
+    const adminLimitGet = await uploadPdfInitGet(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    );
+    const adminLimitJson: any = await adminLimitGet.json();
+    assert.equal(adminLimitGet.status, 200);
+    assert.equal(adminLimitJson.directStorageEnabled, true);
+    assert.equal(adminLimitJson.maxStorageBytes, 50 * 1024 * 1024);
+
+    // 2. Above configured 50 MB cap rejected cleanly (413), wrong MIME rejected (400)
+    const overMaxInit = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ fileName: "massive.pdf", fileSizeBytes: 55 * 1024 * 1024, contentType: "application/pdf" }),
+      })
+    );
+    assert.equal(overMaxInit.status, 413, "> 50 MB must be rejected with 413");
+
+    const badMimeInit = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ fileName: "notes.txt", fileSizeBytes: 1024, contentType: "text/plain" }),
+      })
+    );
+    assert.equal(badMimeInit.status, 400, "Non-PDF MIME/extension must be rejected with 400");
+
+    // 3. Interrupted upload + explicit DELETE cleanup + stale sweep
+    const abortInitRes = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ fileName: "aborted.pdf", fileSizeBytes: 6 * 1024 * 1024, contentType: "application/pdf" }),
+      })
+    );
+    assert.equal(abortInitRes.status, 200);
+    const abortInitJson: any = await abortInitRes.json();
+    assert.equal(bucketCreatedPrivate, true);
+    assert.equal(fakeObjects.size, 0, "Stale >2h object was swept during init");
+    assert.ok(abortInitJson.path.startsWith(`imports/${ADMIN_USER.id}/`), "Storage path scoped to admin user");
+    assert.ok(!abortInitJson.path.includes("aborted.pdf"), "User filename never trusted as storage path");
+
+    // Simulate partial/aborted upload stored, then client cancels via DELETE
+    fakeObjects.set(abortInitJson.path, Buffer.from("%PDF-1.4\npartial"));
+    const delAbortRes = await uploadPdfInitDelete(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ storagePath: abortInitJson.path, uploadTicket: abortInitJson.uploadTicket }),
+      })
+    );
+    assert.equal(delAbortRes.status, 200);
+    assert.equal(fakeObjects.has(abortInitJson.path), false, "Aborted upload object deleted immediately");
+
+    // Missing object (e.g. failed network upload) returns 404 cleanly on process attempt
+    const missingObjRes = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: abortInitJson.path,
+          uploadTicket: abortInitJson.uploadTicket,
+          fileName: "aborted.pdf",
+        }),
+      })
+    );
+    assert.equal(missingObjRes.status, 404, "Missing storage object must return 404 cleanly");
+
+    // 4. Malformed non-PDF object in storage is rejected (400) AND removed from storage
+    const malformedInitRes = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ fileName: "fake.pdf", fileSizeBytes: 1024, contentType: "application/pdf" }),
+      })
+    );
+    const malformedInitJson: any = await malformedInitRes.json();
+    fakeObjects.set(malformedInitJson.path, Buffer.from("NOT_A_PDF_HEADER"));
+    const malformedProcRes = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: malformedInitJson.path,
+          uploadTicket: malformedInitJson.uploadTicket,
+          fileName: "fake.pdf",
+        }),
+      })
+    );
+    assert.equal(malformedProcRes.status, 400, "Spoofed stored bytes without %PDF- rejected with 400");
+    assert.equal(fakeObjects.has(malformedInitJson.path), false, "Malformed stored object cleaned up automatically");
+
+    // 5. Path traversal / forged ticket rejected (403)
+    const tamperedPathProc = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: "imports/other-user/1700000000000-00000000-0000-4000-8000-000000000000.pdf",
+          uploadTicket: malformedInitJson.uploadTicket,
+          fileName: "evil.pdf",
+        }),
+      })
+    );
+    assert.equal(tamperedPathProc.status, 403, "Cross-admin / tampered storagePath must return 403");
+
+    // 6. Retry > 4 MB valid PDF (> 5 MB padded PDF) succeeds end-to-end AND cleans up storage object
+    const paddedLargePdf = Buffer.concat([
+      wedMissingPdf,
+      Buffer.from(`\n% ${"A".repeat(5 * 1024 * 1024)}\n`),
+    ]);
+    assert.ok(paddedLargePdf.length > 5 * 1024 * 1024, "Test PDF must exceed 4 MB serverless cap");
+
+    const largeInitRes = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          fileName: "University_Large_Master.pdf",
+          fileSizeBytes: paddedLargePdf.length,
+          contentType: "application/pdf",
+        }),
+      })
+    );
+    assert.equal(largeInitRes.status, 200);
+    const largeInitJson: any = await largeInitRes.json();
+    assert.equal(largeInitJson.mode, "signed-storage");
+    fakeObjects.set(largeInitJson.path, paddedLargePdf);
+
+    const largeProcRes = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: largeInitJson.path,
+          uploadTicket: largeInitJson.uploadTicket,
+          fileName: "University_Large_Master.pdf",
+        }),
+      })
+    );
+    assert.equal(largeProcRes.status, 200, "> 4 MB direct-storage PDF must extract cleanly");
+    const largeProcJson: any = await largeProcRes.json();
+    assert.equal(largeProcJson.success, true);
+    assert.equal(largeProcJson.preview.timetables.length, 1);
+    assert.equal(fakeObjects.has(largeInitJson.path), false, "Processed >4 MB temp object deleted after extraction");
+
+    // 7. Also verify < 4 MB PDF via signed storage flow + NDJSON stream mode
+    const smallInitRes = await uploadPdfInitPost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          fileName: "University_Small.pdf",
+          fileSizeBytes: wedMissingPdf.length,
+          contentType: "application/pdf",
+        }),
+      })
+    );
+    const smallInitJson: any = await smallInitRes.json();
+    fakeObjects.set(smallInitJson.path, Buffer.from(wedMissingPdf));
+    const smallStreamRes = await uploadPdfRoutePost(
+      new NextRequest("http://localhost:3000/api/admin/timetable/upload-pdf?stream=true", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          storagePath: smallInitJson.path,
+          uploadTicket: smallInitJson.uploadTicket,
+          fileName: "University_Small.pdf",
+        }),
+      })
+    );
+    assert.equal(smallStreamRes.status, 200);
+    const ndjsonText = await smallStreamRes.text();
+    assert.ok(ndjsonText.includes('"type":"complete"') && ndjsonText.includes('"success":true'), "NDJSON stream returns complete preview");
+    assert.equal(fakeObjects.size, 0, "No orphan objects remain in storage after test suite");
+    console.log("  PASS: Signed storage upload (<4 MB & >4 MB), auth guards, malformed/tamper blocking, abort cleanup & retry");
+  } finally {
+    setTestPdfStorageBackendForTesting(null);
+  }
 
   // -------------------------------------------------------------------------
   // TEST 3: Existing Excel (.xlsx) Importer Backward Compatibility
