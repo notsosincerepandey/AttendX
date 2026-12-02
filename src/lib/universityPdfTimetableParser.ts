@@ -517,25 +517,31 @@ function parseBranchFromHeaderText(headerText: string): {
     }
   }
 
-  // Extract parenthesized branch name if present: "B.Tech (Biotechnology)"
+  // Extract parenthesized branch name ONLY when explicit Branch/Degree context exists and token is not short uppercase faculty initials like "(AKPE)"
   const parenMatch = candidate.match(/\(([^)]{3,40})\)/);
-  if (parenMatch) {
+  if (
+    parenMatch &&
+    (/\b(?:Branch|Dept|Department|B\.?\s*Tech|M\.?\s*Tech|Engineering|Engg)\b/i.test(headerText) ||
+      /\s/.test(parenMatch[1].trim()))
+  ) {
     const rawName = parenMatch[1].trim();
-    const normalized = normalizeBranchCode(rawName);
-    const derivedCode =
-      normalized.length <= 10
-        ? normalized
-        : rawName
-            .split(/\s+/)
-            .filter((w) => !["and", "&", "of", "the", "engineering"].includes(w.toLowerCase()))
-            .map((w) => w[0]?.toUpperCase() || "")
-            .join("") || rawName.slice(0, 6).toUpperCase();
-    return {
-      degree,
-      branch: rawName,
-      branchCode: derivedCode,
-      confidence: "medium",
-    };
+    if (!/^[A-Z]{2,6}$/.test(rawName)) {
+      const normalized = normalizeBranchCode(rawName);
+      const derivedCode =
+        normalized.length <= 10
+          ? normalized
+          : rawName
+              .split(/\s+/)
+              .filter((w) => !["and", "&", "of", "the", "engineering"].includes(w.toLowerCase()))
+              .map((w) => w[0]?.toUpperCase() || "")
+              .join("") || rawName.slice(0, 6).toUpperCase();
+      return {
+        degree,
+        branch: rawName,
+        branchCode: derivedCode,
+        confidence: "medium",
+      };
+    }
   }
 
   return {
@@ -636,15 +642,23 @@ function parseHeaderScope(
     }
   }
 
-  // 6. Room
+  // 6. Room (normalize TL204 -> TL-204, prioritize explicit Room label or Branch header line before scanning)
   let room = "";
+  const normalizeHeaderRoom = (tok: string): string => {
+    const clean = tok.trim().toUpperCase();
+    const m = clean.match(/^(TL|LH|LT|CR|CL|CH|BB|LAB)-?(\d{1,4}[A-Z]?)$/i);
+    if (m) return `${m[1].toUpperCase()}-${m[2].toUpperCase()}`;
+    return clean;
+  };
   const roomLabeledMatch = rawHeaderText.match(/Room\s*(?:No\.?|Number)?\s*[:\-]?\s*([A-Z]{1,5}-?\d{2,4}[A-Z]?)/i);
   if (roomLabeledMatch) {
-    room = roomLabeledMatch[1].toUpperCase();
+    room = normalizeHeaderRoom(roomLabeledMatch[1]);
   } else {
-    const standaloneRoomMatch = rawHeaderText.match(/\b(TL-\d{2,4}|LH-\d{2,4}|LT-\d{1,3}|CR-\d{2,4}|L-\d{2,4}|CH-\d{2,4})\b/i);
+    const branchOrSemLine = lines.find((l) => /\b(?:Branch|Sem(?:ester)?)\s*:/i.test(l));
+    const roomSearchTarget = branchOrSemLine ? `${branchOrSemLine}\n${rawHeaderText}` : rawHeaderText;
+    const standaloneRoomMatch = roomSearchTarget.match(/\b(TL-?\d{2,4}|LH-?\d{2,4}|LT-?\d{1,3}|CR-?\d{2,4}|L-?\d{2,4}|CH-?\d{2,4})\b/i);
     if (standaloneRoomMatch) {
-      room = standaloneRoomMatch[1].toUpperCase();
+      room = normalizeHeaderRoom(standaloneRoomMatch[1]);
     }
   }
 
@@ -758,22 +772,65 @@ function extractFacultyAbbreviationsFromText(facultyText: string, legend: Record
   const parenRegex = /([A-Za-z.\s']+?)\s*\(([A-Za-z]{2,6})\)/g;
   let m: RegExpExecArray | null;
   while ((m = parenRegex.exec(facultyText)) !== null) {
-    const rawName = m[1].replace(/^[\s&+,/]+|[\s&+,/]+$/g, "").trim();
+    const rawName = m[1]
+      .replace(/^[\s&+,/]+|[\s&+,/]+$/g, "")
+      .replace(/^(?:THEORY(?:\s+AND\s+PRACTICAL)?|PRACTICAL)(?:\s+\d+)*/i, "")
+      .replace(/^\d+(?:\s+\d+)*\s+/, "")
+      .trim();
     const abbr = m[2].trim().toUpperCase();
     if (rawName.length >= 3 && abbr.length >= 2) {
       legend[abbr] = rawName;
     }
   }
+
+  // Pattern 2: "TK = MS. TANYA KUMARI", "GY= MS. GARIMA YADAV", "SP-DR.SUSHAMA PANDEY", "SG-DR.SHIVANGI GAUTAM"
+  const eqRegex = /(?:^|[/,;.]\s*|\s+)([A-Z]{2,5})\s*(?:=|-)\s*((?:Dr|Prof|Mr|Mrs|Ms|Miss|Km)\.?\s*[A-Za-z.\s']+?)(?=(?:\s+[A-Z]{2,5}\s*(?:=|-)|[/,;]|$))/gi;
+  while ((m = eqRegex.exec(facultyText)) !== null) {
+    const abbr = m[1].trim().toUpperCase();
+    const rawName = m[2].replace(/\s+/g, " ").replace(/[.]+$/, "").trim();
+    if (abbr.length >= 2 && rawName.length >= 4 && !legend[abbr]) {
+      legend[abbr] = rawName;
+    }
+  }
 }
 
-const ROOM_PREFIX_REGEX = /^(TL|LH|LT|CR|CL|ITRC|CH|BB|L|LAB)-?\d{1,4}[A-Z]?$/i;
+const ROOM_PREFIX_REGEX = /^(TL|LH|LT|CR|CL|I?TRC|CH|BB|L|LAB)-?\d{1,4}[A-Z]?$/i;
 
 function isRoomCodeToken(token: string): boolean {
-  return ROOM_PREFIX_REGEX.test(token.trim());
+  return ROOM_PREFIX_REGEX.test(token.trim().replace(/^\/+/, ""));
+}
+
+function normalizeExtractedRoomToken(rawRoom: string): string {
+  const cleaned = rawRoom.trim().replace(/^\/+/, "").replace(/\s+/g, " ");
+  const trcMatch = cleaned.match(/^(?:I?TRC)-?0*(\d{1,3})([A-Z]?)$/i);
+  if (trcMatch) {
+    const num = trcMatch[1].padStart(2, "0");
+    return `ITRC-${num}${trcMatch[2].toUpperCase()}`;
+  }
+  const stdMatch = cleaned.match(/^(TL|CL|LH|LT|CH|CR|BB|LAB)-?(\d{1,4}[A-Z]?)$/i);
+  if (stdMatch) {
+    const prefix = stdMatch[1].toUpperCase();
+    return `${prefix}-${stdMatch[2].toUpperCase()}`;
+  }
+  if (/^\d{3}$/.test(cleaned)) return cleaned;
+  return cleaned;
+}
+
+const CELL_ROOM_REGEX =
+  /(?:^|[\s/])((?:TL|CL|LH|LT|CH|CR|BB|L)-?\d{3}[A-Z]?|(?:TL|CL|LH|LT|CH|CR|BB|L)-\d{2,4}[A-Z]?|(?:I?TRC)-?\d{1,4}[A-Z]?|LAB-?\d{1,4}|(?:p['’]?ceutic|micro|chemistry|physics|hap|[A-Za-z]+)\s*Lab(?:\s*(?:GF|FF|SF))?)(?=$|[\s/,]|[A-Za-z]{2,5}(?:$|[\s/,]))/i;
+
+function extractRoomFromCellText(text: string): { room: string; rawMatchText: string } {
+  const m = text.match(CELL_ROOM_REGEX);
+  if (!m) return { room: "", rawMatchText: "" };
+  const rawTok = m[1].trim();
+  return {
+    room: normalizeExtractedRoomToken(rawTok),
+    rawMatchText: rawTok,
+  };
 }
 
 function findSubjectCodeInText(text: string, subjectMap?: Map<string, TimetableSubject>): string {
-  const regex = /\b([A-Z]{2,5}-?[A-Z]?\d{2,4}[A-Z]{0,2})\b/g;
+  const regex = /(?:^|[\s\/\-–:]|[PT]\/?[1-4])([A-Z]{2,5}-?[A-Z]?\d{2,4}[A-Z]{0,2})\b/g;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(text)) !== null) {
     const candidate = m[1].toUpperCase();
@@ -788,6 +845,23 @@ function findSubjectCodeInText(text: string, subjectMap?: Map<string, TimetableS
     const candidate = m[1].toUpperCase();
     if (!isRoomCodeToken(candidate)) {
       return candidate;
+    }
+  }
+  // Handle concatenated subject code + faculty initials (e.g., "BPT111PGS" when "BPT111P" is in subjectMap)
+  if (subjectMap && subjectMap.size > 0) {
+    const tokens = text.split(/[^A-Za-z0-9-]+/).filter(Boolean);
+    for (const tok of tokens) {
+      const upperTok = tok.toUpperCase();
+      if (isRoomCodeToken(upperTok)) continue;
+      for (const subj of subjectMap.values()) {
+        const cleanCode = subj.code.toUpperCase();
+        if (upperTok.startsWith(cleanCode) && upperTok.length > cleanCode.length && upperTok.length <= cleanCode.length + 4) {
+          const suffix = upperTok.slice(cleanCode.length);
+          if (/^[A-Z]{1,4}$/.test(suffix)) {
+            return subj.code;
+          }
+        }
+      }
     }
   }
   return "";
@@ -862,29 +936,54 @@ function parsePageLegend(
 
     const codeItemIdx = row.findIndex((r) => {
       const tok = r.str.trim().replace(/:$/, "").replace(/\s+/g, "");
-      return r.x < 95 && codePattern.test(tok) && !isRoomCodeToken(tok);
+      return r.x < 310 && codePattern.test(tok) && !isRoomCodeToken(tok);
     });
     if (codeItemIdx === -1) {
-      // Check standalone "ABBR + ABBR2" -> "Name1 + Name2" or "Name (ABBR)" line in legend
+      // Check standalone "ABBR + ABBR2" -> "Name1 + Name2" or "Name (ABBR)" or "ABBR = Name" line in legend
       extractFacultyAbbreviationsFromText(rowFullText, facultyLegend);
       continue;
     }
 
-    const code = row[codeItemIdx].str.trim().replace(/\s+/g, "").toUpperCase();
+    const code = row[codeItemIdx].str.trim().replace(/:$/, "").replace(/\s+/g, "").toUpperCase();
+    const before = row.slice(0, codeItemIdx);
     const rest = row.slice(codeItemIdx + 1);
+    const isSwappedColumnOrder =
+      before.some((b) => /[A-Za-z]{3,}/.test(b.str) && !/^[0-6]$/.test(b.str.trim())) &&
+      row[codeItemIdx].x >= 120;
 
-    // Subject name is typically the next item(s) before single-digit L T P credit columns (x < ~270)
+    // Support both standard (Code | Subject Name | Type | L T P | Faculty)
+    // and swapped arrangement (Subject Name | Code | Cr | Type | L T P | Faculty, e.g. EE SEC-A / SEC-B)
     const nameParts: string[] = [];
     const creditParts: string[] = [];
     const facultyParts: string[] = [];
+    const isLegendTypeToken = (s: string) =>
+      /^(?:THEORY(?:\s+AND\s+PRACTICAL)?|PRACTICAL|AND)$/i.test(s.trim());
+
+    if (isSwappedColumnOrder) {
+      for (const b of before) {
+        if (!/^[0-6]$/.test(b.str.trim()) && !isLegendTypeToken(b.str)) {
+          nameParts.push(b.str);
+        }
+      }
+    }
 
     for (const item of rest) {
+      const trimmedStr = item.str.trim();
       const looksLikeFacultyList =
-        /\b(?:Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Za-z]/i.test(item.str) &&
-        item.str.includes("/");
-      if (/^[0-6]$/.test(item.str) && item.x >= 240 && item.x <= 420 && creditParts.length < 3) {
-        creditParts.push(item.str);
-      } else if (item.x < 275 && creditParts.length === 0 && !looksLikeFacultyList) {
+        /\b(?:Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Za-z]/i.test(trimmedStr) &&
+        (trimmedStr.includes("/") || trimmedStr.includes("+"));
+      const multiCreditMatch = trimmedStr.match(/^([0-6])\s+([0-6])\s+([0-6])$/);
+      if (multiCreditMatch && creditParts.length === 0) {
+        creditParts.push(multiCreditMatch[1], multiCreditMatch[2], multiCreditMatch[3]);
+      } else if (/^[0-6]$/.test(trimmedStr) && item.x >= 200 && item.x <= 460 && creditParts.length < 3) {
+        // In swapped legends (e.g. EE), a standalone total-credit digit sits around x=273 BEFORE L T P at x>=420;
+        // in standard legends, a standalone total-credit digit before "THEORY"/"PRACTICAL" sits at x < 260
+        if (isSwappedColumnOrder && item.x < 340) continue;
+        if (!isSwappedColumnOrder && item.x < 245 && rest.some((r) => isLegendTypeToken(r.str))) continue;
+        creditParts.push(trimmedStr);
+      } else if (isLegendTypeToken(trimmedStr)) {
+        continue;
+      } else if (!isSwappedColumnOrder && item.x < 275 && creditParts.length === 0 && !looksLikeFacultyList) {
         nameParts.push(item.str);
       } else {
         facultyParts.push(item.str);
@@ -897,6 +996,15 @@ function parsePageLegend(
 
     if (facultyRaw) {
       extractFacultyAbbreviationsFromText(facultyRaw, facultyLegend);
+
+      // Handle "BKP  Prof. B.K. Pandey" (standalone uppercase abbr cell paired with faculty name)
+      if (facultyParts.length >= 2 && /^[A-Z]{2,5}$/.test(facultyParts[0].trim())) {
+        const loneAbbr = facultyParts[0].trim().toUpperCase();
+        const loneName = facultyParts.slice(1).join(" ").trim();
+        if (!facultyLegend[loneAbbr] && /\b(?:Dr|Prof|Mr|Mrs|Ms|Miss)\b/i.test(loneName)) {
+          facultyLegend[loneAbbr] = loneName;
+        }
+      }
 
       // Handle "NiH + AK  Ms. Niharika Singh + Mr. Anand Kumar"
       const plusSplit = facultyParts.filter((p) => p.includes("+") || p.includes("/"));
@@ -1126,12 +1234,29 @@ function detectDayRows(
   // Detect first legend subject code row below the last Day label so Saturday's bottom never swallows the legend
   const lastDayY = completedDays[completedDays.length - 1].yCenter;
   const legendStartCandidate = gridItems.find((item) => {
-    if (item.y <= lastDayY + 1 || item.x > dayLabelMaxX) return false;
+    if (item.y <= lastDayY + 12) return false;
     const tok = item.str.trim().replace(/:$/, "").replace(/\s+/g, "");
-    return /^[A-Z]{2,5}-?[A-Z]?\d{2,4}[A-Z]{0,2}$/.test(tok) && !isRoomCodeToken(tok);
+    if (item.x <= dayLabelMaxX && /^[A-Z]{2,5}-?[A-Z]?\d{2,4}[A-Z]{0,2}$/.test(tok) && !isRoomCodeToken(tok)) {
+      return true;
+    }
+    if (/^O\/C\s*Timetable$/i.test(item.str.trim()) && item.x <= dayLabelMaxX + 40) {
+      return true;
+    }
+    if (/^THEORY(?:\s+AND\s+PRACTICAL)?$|^PRACTICAL$/i.test(item.str.trim()) && item.x >= 250) {
+      return true;
+    }
+    return false;
   });
-  const effectiveMaxBottomY = legendStartCandidate
-    ? Math.min(maxRowBottomY, legendStartCandidate.y - 2)
+  // For swapped-column legends (Subject Name at left, Code at x~215), walk backwards from legend row y to include row's left items
+  const legendRowBoundaryY = legendStartCandidate
+    ? Math.min(
+        ...gridItems
+          .filter((it) => Math.abs(it.y - legendStartCandidate.y) <= 5)
+          .map((it) => it.y)
+      )
+    : undefined;
+  const effectiveMaxBottomY = legendRowBoundaryY
+    ? Math.min(maxRowBottomY, legendRowBoundaryY - 4)
     : maxRowBottomY;
 
   // Deduplicated horizontal grid divider lines spanning at least 22% of page width
@@ -1156,7 +1281,7 @@ function detectDayRows(
     completedDays.length >= 2
       ? (completedDays[completedDays.length - 1].yCenter - completedDays[0].yCenter) /
         (completedDays.length - 1)
-      : 45;
+      : medianRowStep;
 
   return completedDays.map((cur, idx) => {
     const prev = idx > 0 ? completedDays[idx - 1] : null;
@@ -1164,15 +1289,22 @@ function detectDayRows(
 
     const fallbackTop = prev
       ? (prev.yCenter + cur.yCenter) / 2
-      : Math.max(gridHeaderY + 3, cur.yCenter - avgRowHeight * 0.52);
+      : Math.max(gridHeaderY >= 0 ? gridHeaderY + 3 : 0, cur.yCenter - avgRowHeight * 0.52);
     const fallbackBottom = next
       ? (cur.yCenter + next.yCenter) / 2
       : Math.min(effectiveMaxBottomY, cur.yCenter + avgRowHeight * 0.52);
 
-    // For Monday (!prev), anchor strictly to the header bottom border right under Day/Period text baseline
+    // For first row on grid (gridHeaderY >= 0), anchor to header bottom border;
+    // on continuation fragments (gridHeaderY < 0), look for top row divider above cur.yCenter
     let yTop: number;
     if (prev) {
       yTop = findDividerBetween(prev.yCenter + 4, cur.yCenter - 4, fallbackTop);
+    } else if (gridHeaderY < 0) {
+      yTop = findDividerBetween(
+        Math.max(0, cur.yCenter - avgRowHeight * 0.72),
+        cur.yCenter - 6,
+        fallbackTop
+      );
     } else {
       const headerBottomCandidates = dividerYs.filter(
         (y) => y >= gridHeaderY + 1 && y <= Math.min(cur.yCenter - 8, gridHeaderY + 11)
@@ -1265,10 +1397,16 @@ function inferCategoryFromCodeOrText(code: string, text: string): AttendanceCate
   if (/^P\s*\/\s*[1-4]/i.test(text) || /\bLab\b|\bPractical\b/i.test(text) || /P$/i.test(code)) {
     return "Lab";
   }
-  if (/^T\s*[1-4]?\s*\//i.test(text) || /\bTut(orial)?\b/i.test(text)) {
+  if (/^T\s*\/?\s*[1-4]\b/i.test(text) || /^T\s*\/+/i.test(text) || /\bTut(orial)?\b/i.test(text)) {
     return "Tutorial";
   }
   return "Theory";
+}
+
+function isNonAcademicSlotCode(code: string): boolean {
+  return /^(LIBRARY|LIBARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY|ECA(?:-[IVX1-4]+)?(?:\s+CSA)?)$/i.test(
+    (code || "").trim()
+  );
 }
 
 function parseStructuredCellEntry(
@@ -1297,23 +1435,34 @@ function parseStructuredCellEntry(
     .replace(/\s+/g, " ")
     .trim();
 
-  // Check for special non-course cell keywords
-  if (/^(LIBRARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY)$/i.test(cleanedText)) {
-    const upper = cleanedText.toUpperCase();
-    const friendly =
-      upper === "LIBRARY"
-        ? "Library / Self-Study"
-        : `${upper[0]}${upper.slice(1).toLowerCase()} Period`;
+  // Check for special non-course cell keywords (including ECA / ECA-II CSA co-curricular & PDF spelling LIBARY)
+  if (/^(LIBRARY|LIBARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY|ECA(?:\s*-\s*[IVX1-4]+)?(?:\s+CSA)?)$/i.test(cleanedText)) {
+    const upper = cleanedText.toUpperCase().replace(/\s+/g, " ");
+    const isLibrary = upper === "LIBRARY" || upper === "LIBARY";
+    const isEca = /^ECA\b/i.test(upper);
+    const ecaCode = upper.startsWith("ECA-II") ? "ECA-II" : upper.startsWith("ECA-I") ? "ECA-I" : "ECA";
+    const subjectCode = isLibrary ? "LIBRARY" : isEca ? ecaCode : upper;
+    const friendly = isLibrary
+      ? "Library / Self-Study"
+      : isEca
+      ? /CSA/i.test(upper)
+        ? "Extra Curricular Activity (CSA)"
+        : "Extra Curricular Activity"
+      : `${upper[0]}${upper.slice(1).toLowerCase()} Period`;
+    const reviewReason =
+      upper === "LIBARY"
+        ? `Non-academic slot "LIBARY" (source PDF spelling of LIBRARY) flagged for admin review.`
+        : `Non-academic or special slot "${upper}" flagged for admin review.`;
     return {
-      subjectCode: upper,
+      subjectCode,
       subjectName: friendly,
       category: "Theory",
       batch: "ALL",
-      room: upper === "LIBRARY" ? "Library" : defaultRoom || "TBD",
+      room: isLibrary ? "Library" : isEca && /CSA/i.test(upper) ? "Activity / CSA" : defaultRoom || "TBD",
       unrecognizedSubject: false,
       unrecognizedFaculty: [],
       needsReview: true,
-      reviewReason: `Non-academic or special slot "${upper}" flagged for admin review.`,
+      reviewReason,
       confidence: "medium",
       incompatibleBatch: false,
     };
@@ -1329,11 +1478,13 @@ function parseStructuredCellEntry(
   let needsReview = false;
   let reviewReason: string | undefined;
 
-  // Match genuine subject code inside entry (explicitly excluding room prefixes like TL-206, L-104, ITRC-02)
+  // Match genuine subject code inside entry (explicitly excluding room prefixes like TL-206, L-104, ITRC-02, TRC-01)
   subjectCode = findSubjectCodeInText(cleanedText, subjectMap);
 
-  // Case 1: Lab slash syntax: P/1/BIT-104/Internet and Web Designing/TH/ITRC-03 OR P/2/BSM-131/
-  const labPrefixMatch = cleanedText.match(/^P\s*\/\s*([A-Z0-9]+)\s*\/(.*)$/i);
+  // Case 1: Lab slash syntax: P/1/BIT-104/..., P/2/BSM-131/, or missing post-digit slash P/1BHS-152/LL/SP
+  const labPrefixMatch =
+    cleanedText.match(/^P\s*\/\s*([1-4])\s*(?:\/+|(?=[A-Z]{2,5}))(.*)$/i) ||
+    cleanedText.match(/^P\s*\/\s*([A-Z0-9]+)\s*\/(.*)$/i);
   if (labPrefixMatch) {
     category = "Lab";
     const batchRes = normalizeBatchToken(`P${labPrefixMatch[1]}`);
@@ -1345,8 +1496,6 @@ function parseStructuredCellEntry(
       .map((s) => s.trim())
       .filter(Boolean);
 
-    // Look for room token anywhere in segments
-    const roomRegex = /\b(TL-\d{2,4}|CL-\d{2,4}|ITRC-\d{2,4}|L-\d{2,4}|CH-\d{2,4}|LH-\d{2,4}|CR-\d{2,4}|BB-\d{2,4}|LAB-?\d{1,4}|(?:p['’]?ceutic|micro|chemistry|physics|hap|[A-Za-z]+)\s*Lab(?:\s*(?:GF|FF|SF))?)\b/i;
     const facParts: string[] = [];
 
     for (const seg of segments) {
@@ -1363,10 +1512,10 @@ function parseStructuredCellEntry(
           }
         }
       }
-      const rMatch = seg.match(roomRegex);
-      if (rMatch && !room) {
-        room = rMatch[1].trim();
-        const leftover = seg.replace(rMatch[0], "").replace(/^[-:\s]+|[-:\s'’]+$/g, "").trim();
+      const { room: extractedSegRoom, rawMatchText } = extractRoomFromCellText(seg);
+      if (extractedSegRoom && !room) {
+        room = extractedSegRoom;
+        const leftover = seg.replace(rawMatchText, "").replace(/^[-:\s]+|[-:\s'’]+$/g, "").trim();
         if (leftover && /^[A-Za-z,\s&]{2,20}$/.test(leftover)) {
           facParts.push(leftover);
         }
@@ -1377,14 +1526,14 @@ function parseStructuredCellEntry(
       if (legendSubj && seg.toLowerCase().includes(legendSubj.name.slice(0, 8).toLowerCase())) {
         continue;
       }
-      if (/^[A-Za-z0-9,\s&.+]{1,25}$/.test(seg) && !/\bEngineering\b|\bDesign\b|\bChemistry\b/i.test(seg)) {
+      if (/^[A-Za-z0-9,\s&.+()]{1,35}$/.test(seg) && !/\bEngineering\b|\bDesign\b|\bChemistry\b/i.test(seg)) {
         facParts.push(seg);
       }
     }
     rawFaculty = facParts.join(" / ");
   } else {
-    // Case 2: Tutorial slash syntax: T1/BSM-110/UF/TL-206 or T2//BSM-110/RK/TL-206
-    const tutMatch = cleanedText.match(/^T\s*([A-Z0-9]*)\s*\/+(.*)$/i);
+    // Case 2: Tutorial slash syntax: T1/BSM-110/UF/TL-206, T2//BSM-110/RK/TL-206, or T/2/BHS-152/TL-110/MRA/SG
+    const tutMatch = cleanedText.match(/^T(?:\s*\/?\s*([1-4])\b)?\s*\/+(.*)$/i);
     if (tutMatch) {
       category = "Tutorial";
       const bTok = tutMatch[1] ? `T${tutMatch[1]}` : "T1";
@@ -1396,22 +1545,25 @@ function parseStructuredCellEntry(
         .split("/")
         .map((s) => s.trim())
         .filter(Boolean);
-      const roomRegex = /\b(TL-\d{2,4}|CL-\d{2,4}|L-\d{2,4}|CH-\d{2,4}|LH-\d{2,4}|CR-\d{2,4}|BB-\d{2,4}|LAB-?\d{1,4})\b/i;
       const facParts: string[] = [];
       for (const seg of segments) {
         if (subjectCode && normalizeCodeKey(seg) === normalizeCodeKey(subjectCode)) continue;
-        const rMatch = seg.match(roomRegex);
-        if (rMatch && !room) {
-          room = rMatch[1].toUpperCase();
+        const { room: extractedSegRoom, rawMatchText } = extractRoomFromCellText(seg);
+        if (extractedSegRoom && !room) {
+          room = extractedSegRoom;
+          const leftover = seg.replace(rawMatchText, "").replace(/^[-:\s]+|[-:\s]+$/g, "").trim();
+          if (leftover && /^[A-Za-z,\s&]{2,15}$/.test(leftover)) {
+            facParts.push(leftover);
+          }
           continue;
         }
-        if (/^[A-Za-z,\s&]{2,15}$/.test(seg)) {
+        if (/^[A-Za-z,\s&]{2,20}$/.test(seg)) {
           facParts.push(seg);
         }
       }
       rawFaculty = facParts.join(" / ");
     } else {
-      // Case 3: Standard Theory / Mixed cell: "L BSM-110 TL-206 VB" or "BPT105T AV CH-206"
+      // Case 3: Standard Theory / Space-or-dash Tutorial: "L BSM-110 TL-206 VB", "T1 BIT-159 TB TL-115", "T1 – BP204T"
       category = inferCategoryFromCodeOrText(subjectCode, cleanedText);
       const batchHint = cleanedText.match(/\b(P[1-4]|T[1-4])\b/i);
       if (batchHint) {
@@ -1420,21 +1572,21 @@ function parseStructuredCellEntry(
         incompatibleBatch = batchRes.incompatible;
       }
 
-      const roomMatch = cleanedText.match(
-        /\b(TL-\d{2,4}|CL-\d{2,4}|ITRC-\d{2,4}|LH-\d{2,4}|L-\d{2,4}|CH-\d{2,4}|CR-\d{2,4}|BB-\d{2,4}|LAB-?\d{1,4}|Physics\s*Lab|Chemistry\s*Lab|Micro\s*Lab)\b/i
-      );
-      if (roomMatch) {
-        room = roomMatch[1];
+      const { room: extractedCellRoom, rawMatchText } = extractRoomFromCellText(cleanedText);
+      if (extractedCellRoom) {
+        room = extractedCellRoom;
       }
 
-      // Extract short faculty initials left over after stripping L, subjectCode, room, time ranges
+      // Extract short faculty initials left over after stripping L, T1..T4, subjectCode, room, time ranges
       let remainder = cleanedText
         .replace(/^\bL\b\s*/i, "")
+        .replace(/^(?:T\s*\/?\s*[1-4]|P\s*\/?\s*[1-4])\b[\s\-–:]*/i, "")
         .replace(/\b\d{1,2}[:.]\d{2}\s*[-–]\s*\d{1,2}[:.]\d{2}\b/g, "")
         .replace(subjectCode ? new RegExp(subjectCode.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : "", "")
-        .replace(roomMatch ? roomMatch[0] : "", "")
+        .replace(rawMatchText ? new RegExp(rawMatchText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : "", "")
+        .replace(/\b(P[1-4]|T[1-4])\b/gi, "")
         .trim();
-      remainder = remainder.replace(/^[/\-,:\s]+|[/\-,:\s]+$/g, "").trim();
+      remainder = remainder.replace(/^[/\-–,:\s]+|[/\-–,:\s]+$/g, "").trim();
       if (remainder && /^[A-Za-z0-9\s/,&+.]{1,25}$/.test(remainder)) {
         rawFaculty = remainder;
       }
@@ -1477,10 +1629,9 @@ function parseStructuredCellEntry(
     }
   }
 
+  // Respect explicit cell room; otherwise fall back to header default room or Room-TBD (never fabricate Physics/Chemistry Lab)
   if (!room) {
-    if (category === "Lab" && /physics/i.test(subjectName)) room = "Physics Lab";
-    else if (category === "Lab" && /chemistry/i.test(subjectName)) room = "Chemistry Lab";
-    else room = defaultRoom || "Room-TBD";
+    room = defaultRoom || "Room-TBD";
   }
 
   const { facultyText, unrecognizedAbbrs } = resolveFacultyDisplay(rawFaculty, facultyLegend);
@@ -1561,15 +1712,22 @@ function splitHorizontalLineIntoCellSegments(
     const prev = curItems[curItems.length - 1];
     const cur = line.items[i];
     const gap = cur.x - (prev.x + prev.width);
+    const curText = cur.str.trim();
     const startsNewCellToken =
-      /^(L$|P\s*\/\s*[1-4]|T\s*[1-4]?\s*\/|<-{2,})/i.test(cur.str.trim());
+      /^(L$|P\s*\/\s*[1-4]|T\s*\/?\s*[1-4](?:\b|\/)|<-{2,}|ECA\b|LIBRARY\b|LIBARY\b)/i.test(curText);
 
-    // Split if gap crosses between different columns AND starts a new token, OR large empty gap (> 36px)
     const prevCols = findOverlappingPeriods(prev.x, prev.x + prev.width, columns, true);
     const curCols = findOverlappingPeriods(cur.x, cur.x + cur.width, columns, true);
     const crossedColumn = prevCols[0] !== curCols[0];
+    const curBlockIsSpanningLab = /^((?:<-{2,}\s*)?P\s*\/\s*[1-4]|<-{2,})/i.test(
+      curItems.map((it) => it.str).join(" ").trim()
+    );
 
-    if ((crossedColumn && startsNewCellToken && gap > 4) || gap > 42) {
+    if (
+      (crossedColumn && startsNewCellToken && gap > 3) ||
+      (crossedColumn && gap > 20 && !curBlockIsSpanningLab) ||
+      gap > 42
+    ) {
       segments.push({
         y: line.y,
         xLeft: curItems[0].x,
@@ -1638,8 +1796,10 @@ function extractSlotsFromStandardGrid(params: {
   pageHeight: number;
   gridItems: PositionedTextItem[];
   vectorBoxes: VectorRectBox[];
+  vLines?: { x: number; y1: number; y2: number }[];
   columns: PeriodColumnAnchor[];
   dayRows: DayRowBand[];
+  orphanTailDay?: string;
   defaultRoom: string;
   subjectMap: Map<string, TimetableSubject>;
   facultyLegend: Record<string, string>;
@@ -1650,8 +1810,10 @@ function extractSlotsFromStandardGrid(params: {
     pageHeight,
     gridItems,
     vectorBoxes,
+    vLines = [],
     columns,
     dayRows,
+    orphanTailDay,
     defaultRoom,
     subjectMap,
     facultyLegend,
@@ -1660,9 +1822,127 @@ function extractSlotsFromStandardGrid(params: {
   const firstColLeft = (columns[0]?.xLeft ?? 65) - 6;
   const extractedSlots: ExtractedPdfSlot[] = [];
 
-  for (let dayIdx = 0; dayIdx < dayRows.length; dayIdx++) {
-    const dayBand = dayRows[dayIdx];
-    const isLastDay = dayIdx === dayRows.length - 1;
+  // Check whether this grid uses interior vertical border rules (used to verify merged multi-period cells)
+  const longVLines = vLines.filter((v) => v.y2 - v.y1 >= 8);
+  let interiorDividerMatches = 0;
+  for (let i = 0; i < columns.length - 1; i++) {
+    const c1 = columns[i];
+    const c2 = columns[i + 1];
+    if (c2.xLeft - c1.xRight > 30) continue; // skip Lunch gap
+    const midMinX = Math.min(c1.xHeaderRight, c1.xRight) - 10;
+    const midMaxX = Math.max(c2.xHeaderLeft, c2.xLeft) + 10;
+    if (longVLines.some((v) => v.x >= midMinX && v.x <= midMaxX)) {
+      interiorDividerMatches++;
+    }
+  }
+  const gridHasInteriorVLines = interiorDividerMatches >= 2;
+
+  const resolveVLineMergedPeriods = (
+    line: TextLineGroup,
+    allRowItems: PositionedTextItem[]
+  ): number[] => {
+    const textPeriods = findOverlappingPeriods(line.xLeft, line.xRight, columns);
+    if (!gridHasInteriorVLines) return textPeriods;
+
+    const crossingXs = Array.from(
+      new Set(
+        longVLines
+          .filter((v) => v.y1 <= line.y + 1.5 && v.y2 >= line.y - 1.5)
+          .map((v) => v.x)
+      )
+    ).sort((a, b) => a - b);
+    if (crossingXs.length < 2) return textPeriods;
+
+    const leftBorders = crossingXs.filter(
+      (vx) => vx <= line.xLeft + 8 && vx >= firstColLeft - 14
+    );
+    const rightBorders = crossingXs.filter((vx) => vx >= line.xRight - 8);
+    const leftBorder = leftBorders[leftBorders.length - 1];
+    const rightBorder = rightBorders[0];
+    if (leftBorder === undefined || rightBorder === undefined || rightBorder - leftBorder < 28) {
+      return textPeriods;
+    }
+
+    const cellPeriods = findOverlappingPeriods(leftBorder + 4, rightBorder - 4, columns);
+    if (cellPeriods.length <= textPeriods.length) return textPeriods;
+    // Never bridge across Lunch gap automatically unless text itself spans both sides
+    if (
+      cellPeriods.some((p, idx) => idx > 0 && p === 5 && cellPeriods[idx - 1] === 4) &&
+      !(textPeriods.includes(4) && textPeriods.includes(5))
+    ) {
+      return textPeriods;
+    }
+
+    const isArrow = /<-{2,}|-{2,}>/.test(line.text);
+    if (!isArrow) {
+      // Ensure no unrelated horizontal peer sits in a different period inside [leftBorder, rightBorder] at the exact same baseline
+      const lineSet = new Set(line.items);
+      const hasSameBaselinePeer = allRowItems.some((it) => {
+        if (lineSet.has(it) || Math.abs(it.y - line.y) > 7) return false;
+        const cx = it.x + it.width / 2;
+        if (cx <= leftBorder + 3 || cx >= rightBorder - 3) return false;
+        const pCols = findOverlappingPeriods(it.x, it.x + it.width, columns);
+        return pCols.some((p) => !textPeriods.includes(p));
+      });
+      if (hasSameBaselinePeer) return textPeriods;
+    }
+
+    return cellPeriods;
+  };
+
+  const absorbWrappedContinuations = (
+    baseText: string,
+    candidatePool: PositionedTextItem[],
+    consumedItemSet: Set<PositionedTextItem>,
+    spanLeft: number,
+    spanRight: number,
+    minY: number,
+    maxY: number
+  ): string => {
+    const extras = candidatePool
+      .filter((extra) => {
+        if (consumedItemSet.has(extra)) return false;
+        const cx = extra.x + extra.width / 2;
+        if (cx < spanLeft - 5 || cx > spanRight + 5) return false;
+        if (extra.y <= minY || extra.y > maxY) return false;
+        const t = extra.str.trim();
+        if (!t || /^(LUNCH|RECESS|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)$/i.test(t)) return false;
+        if (/^(P\s*\/?\s*[1-4]|T\s*\/?\s*[1-4]|L\b|<-{2,}|ECA\b|LIBRARY\b|LIBARY\b)/i.test(t)) return false;
+        if (findSubjectCodeInText(t, subjectMap)) return false;
+        const hasRoom = Boolean(extractRoomFromCellText(t).room);
+        const looksLikeFacultyWrap =
+          hasRoom ||
+          /^[A-Za-z0-9.,/&+\s()-]{1,40}$/.test(t);
+        return looksLikeFacultyWrap;
+      })
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+
+    let out = baseText.trim();
+    for (const extra of extras) {
+      consumedItemSet.add(extra);
+      const part = extra.str.trim();
+      out = /[-/]$/.test(out) ? `${out}${part}` : `${out} ${part}`;
+    }
+    return out;
+  };
+
+  // Build list of bands to extract: optional orphan split tail above dayRows[0].yTop + standard dayRows
+  const bandsToProcess: (DayRowBand & { isLastDay: boolean })[] = [];
+  if (orphanTailDay && dayRows.length > 0 && dayRows[0].yTop > 18) {
+    bandsToProcess.push({
+      day: orphanTailDay,
+      yCenter: dayRows[0].yTop / 2,
+      yTop: 0,
+      yBottom: dayRows[0].yTop - 0.5,
+      isLastDay: false,
+    });
+  }
+  dayRows.forEach((d, idx) => {
+    bandsToProcess.push({ ...d, isLastDay: idx === dayRows.length - 1 });
+  });
+
+  for (const dayBand of bandsToProcess) {
+    const isLastDay = dayBand.isLastDay;
     // Filter items strictly inside this Day row (excluding day label column, LUNCH text, and legend below last day)
     const rowItems = gridItems.filter((it) => {
       const bottomLimit = isLastDay ? dayBand.yBottom : dayBand.yBottom + 1;
@@ -1689,9 +1969,14 @@ function extractSlotsFromStandardGrid(params: {
 
     const consumedItemSet = new Set<PositionedTextItem>();
 
-    // Step 2: Process multi-column or single-cell vector boxes that contain spanning/lab text
-    // Sort smallest boxes first so inner sub-boxes capture their exact text before outer merged containers
-    const sortedBoxes = [...rowBoxes].sort((a, b) => a.width * a.height - b.width * b.height);
+    // Step 2: Process multi-column or single-cell vector boxes top-to-bottom (nested child boxes first if enclosed)
+    const sortedBoxes = [...rowBoxes].sort((a, b) => {
+      const aInB = a.left >= b.left - 2 && a.right <= b.right + 2 && a.top >= b.top - 2 && a.bottom <= b.bottom + 2;
+      const bInA = b.left >= a.left - 2 && b.right <= a.right + 2 && b.top >= a.top - 2 && b.bottom <= a.bottom + 2;
+      if (aInB && !bInA) return -1;
+      if (bInA && !aInB) return 1;
+      return a.top - b.top || a.left - b.left || a.width * a.height - b.width * b.height;
+    });
 
     for (const box of sortedBoxes) {
       const boxPeriods = findOverlappingPeriods(box.left + 4, box.right - 4, columns);
@@ -1715,7 +2000,7 @@ function extractSlotsFromStandardGrid(params: {
 
       const entryBlocks: TextLineGroup[][] = [];
       for (const line of lines) {
-        const startsNewEntry = /^(P\s*\/\s*[1-4]|T\s*[1-4]?\s*\/|L\b|<-{2,})/i.test(line.text);
+        const startsNewEntry = /^(P\s*\/\s*[1-4]|T\s*\/?\s*[1-4]?|L\b|<-{2,})/i.test(line.text);
         if (entryBlocks.length === 0 || startsNewEntry) {
           entryBlocks.push([line]);
         } else {
@@ -1735,64 +2020,63 @@ function extractSlotsFromStandardGrid(params: {
       }
 
       for (const block of entryBlocks) {
-        const combinedText = block.map((l) => l.text).join(" ");
-        // Check if this entry actually spans multiple columns (either lab/tutorial span or arrow markers)
+        let combinedText = block.map((l) => l.text).join(" ");
         const minX = Math.min(...block.map((b) => b.xLeft));
         const maxX = Math.max(...block.map((b) => b.xRight));
         const hasLabOrArrow = /^P\s*\/\s*[1-4]|<-{2,}|-{2,}>/i.test(combinedText.replace(/^\s*/, ""));
         const textOverlapCols = findOverlappingPeriods(minX, maxX, columns);
         const isSpanningLab = hasLabOrArrow || textOverlapCols.length > 1;
 
-        // If this block is just a normal single-column lecture ("L BIT-103"), skip in Step 2 so Step 4 parses it cleanly with its room & faculty!
         if (!hasLabOrArrow && textOverlapCols.length <= 1) continue;
-        // Also avoid letting a background fill rect wider than the lab itself steal neighboring lecture columns:
-        // Clamp spanPeriods to the intersection of boxPeriods and either arrow-extended cols (for 4-period labs) or textOverlapCols!
         let spanPeriods = textOverlapCols;
-        if (hasLabOrArrow && /<-{2,}|-{2,}>/.test(combinedText)) {
-          // Determine contiguous empty/lab columns starting from box.left/minX up to box.right (stopping before any non-lab lecture column!)
-          spanPeriods = boxPeriods.filter((p) => {
-            const c = columns.find((col) => col.period === p);
-            if (!c) return false;
-            // Stop if another block in this same box explicitly sits in column p as a non-lab lecture
-            const conflictLecture = entryBlocks.some((other) => {
-              if (other === block) return false;
-              const oText = other.map((l) => l.text).join(" ");
-              if (/^P\s*\/\s*[1-4]|<-{2,}/i.test(oText)) return false;
-              const oMinX = Math.min(...other.map((l) => l.xLeft));
-              const oMaxX = Math.max(...other.map((l) => l.xRight));
-              return findOverlappingPeriods(oMinX, oMaxX, columns).includes(p);
+        if (hasLabOrArrow) {
+          const syntheticLine: TextLineGroup = {
+            y: block[0].y,
+            xLeft: minX,
+            xRight: maxX,
+            text: combinedText,
+            items: block.flatMap((b) => b.items),
+          };
+          const vExpanded = resolveVLineMergedPeriods(syntheticLine, rowItems);
+          if (vExpanded.length >= 2) {
+            spanPeriods = vExpanded;
+          } else if (/<-{2,}|-{2,}>/.test(combinedText)) {
+            spanPeriods = boxPeriods.filter((p) => {
+              const conflictLecture = entryBlocks.some((other) => {
+                if (other === block) return false;
+                const oText = other.map((l) => l.text).join(" ");
+                if (/^P\s*\/\s*[1-4]|<-{2,}/i.test(oText)) return false;
+                const oMinX = Math.min(...other.map((l) => l.xLeft));
+                const oMaxX = Math.max(...other.map((l) => l.xRight));
+                return findOverlappingPeriods(oMinX, oMaxX, columns).includes(p);
+              });
+              return !conflictLecture;
             });
-            return !conflictLecture;
-          });
-          if (spanPeriods.length === 0) spanPeriods = textOverlapCols;
-        } else if (hasLabOrArrow && textOverlapCols.length === 1 && boxPeriods.length === 2) {
-          spanPeriods = boxPeriods;
+            if (spanPeriods.length === 0) spanPeriods = textOverlapCols;
+          } else if (textOverlapCols.length === 1 && boxPeriods.length === 2) {
+            spanPeriods = boxPeriods;
+          }
         }
         if (spanPeriods.length <= 1 && !hasLabOrArrow) continue;
 
         block.forEach((l) => l.items.forEach((it) => consumedItemSet.add(it)));
 
-        // Also consume any short wrapped faculty-initials-only lines directly under this spanning lab within the same box
+        // Consume wrapped faculty/room continuation lines directly beneath this spanning lab block (even across tight sub-rects)
         if (isSpanningLab) {
           const maxBlockY = Math.max(...block.map((b) => b.y));
-          for (const extra of rowItems) {
-            if (consumedItemSet.has(extra)) continue;
-            const cx = extra.x + extra.width / 2;
-            if (
-              cx >= box.left - 3 &&
-              cx <= box.right + 3 &&
-              extra.y > maxBlockY &&
-              extra.y <= box.bottom + 4 &&
-              !findSubjectCodeInText(extra.str, subjectMap) &&
-              !/^(P\s*\/\s*[1-4]|T\s*[1-4]?\s*\/|L\b|<-{2,})/i.test(extra.str) &&
-              /^[A-Za-z]{1,4}(\s*\/\s*[A-Za-z]{1,4})*$/.test(extra.str.trim())
-            ) {
-              consumedItemSet.add(extra);
-            }
-          }
+          const spanLeft = columns.find((c) => c.period === spanPeriods[0])?.xLeft ?? box.left;
+          const spanRight = columns.find((c) => c.period === spanPeriods[spanPeriods.length - 1])?.xRight ?? box.right;
+          combinedText = absorbWrappedContinuations(
+            combinedText,
+            rowItems,
+            consumedItemSet,
+            Math.min(spanLeft, box.left),
+            Math.max(spanRight, box.right),
+            maxBlockY,
+            Math.min(dayBand.yBottom, maxBlockY + 18)
+          );
         }
 
-        // Note: spanPeriods was already cleanly clamped above!
         const parsed = parseStructuredCellEntry(combinedText, defaultRoom, subjectMap, facultyLegend);
         const mergedGroupId = spanPeriods.length > 1 ? `grp-${pageNumber}-${dayBand.day}-${crypto.randomUUID().slice(0, 6)}` : undefined;
 
@@ -1834,7 +2118,7 @@ function extractSlotsFromStandardGrid(params: {
       }
     }
 
-    // Step 3: Check any remaining wide spanning text items (e.g. centered labs without colored box)
+    // Step 3: Check any remaining wide spanning text items (e.g. centered labs or vLines-merged multi-period cells without colored box)
     const remainingItems = rowItems.filter((it) => !consumedItemSet.has(it));
     const rawRemainingLines = groupItemsIntoVisualLines(remainingItems, 4.0);
     const remainingLines: TextLineGroup[] = [];
@@ -1844,38 +2128,33 @@ function extractSlotsFromStandardGrid(params: {
 
     for (const line of remainingLines) {
       if (line.items.some((it) => consumedItemSet.has(it))) continue;
-      const isWideLabLine =
-        /^((<-{2,}\s*)?P\s*\/\s*[1-4]|<-{2,})/i.test(line.text.trim()) &&
-        findOverlappingPeriods(line.xLeft, line.xRight, columns).length >= 2;
+      const isLabOrArrowPrefix = /^((<-{2,}\s*)?P\s*\/\s*[1-4]|<-{2,})/i.test(line.text.trim());
+      if (!isLabOrArrowPrefix) continue;
 
-      if (isWideLabLine) {
-        const spanCols = findOverlappingPeriods(line.xLeft, line.xRight, columns);
+      const textCols = findOverlappingPeriods(line.xLeft, line.xRight, columns);
+      const vCellCols = resolveVLineMergedPeriods(line, rowItems);
+      const spanCols = vCellCols.length >= 2 ? vCellCols : textCols;
+
+      if (spanCols.length >= 2) {
         line.items.forEach((it) => consumedItemSet.add(it));
 
-        // Consume wrapped faculty initials directly beneath this lab line across the spanned columns
         const spanLeft = columns.find((c) => c.period === spanCols[0])?.xLeft ?? line.xLeft;
         const spanRight = columns.find((c) => c.period === spanCols[spanCols.length - 1])?.xRight ?? line.xRight;
-        for (const extra of remainingItems) {
-          if (consumedItemSet.has(extra)) continue;
-          const cx = extra.x + extra.width / 2;
-          if (
-            cx >= spanLeft - 3 &&
-            cx <= spanRight + 3 &&
-            extra.y > line.y &&
-            extra.y <= line.y + 16 &&
-            !findSubjectCodeInText(extra.str, subjectMap) &&
-            !/^(P\s*\/\s*[1-4]|T\s*[1-4]?\s*\/|L\b|<-{2,})/i.test(extra.str) &&
-            /^[A-Za-z]{1,4}(\s*\/\s*[A-Za-z]{1,4})*$/.test(extra.str.trim())
-          ) {
-            consumedItemSet.add(extra);
-          }
-        }
-        const parsed = parseStructuredCellEntry(line.text, defaultRoom, subjectMap, facultyLegend);
+        const combinedText = absorbWrappedContinuations(
+          line.text,
+          remainingItems,
+          consumedItemSet,
+          Math.min(spanLeft, line.xLeft),
+          Math.max(spanRight, line.xRight),
+          line.y,
+          Math.min(dayBand.yBottom, line.y + 18)
+        );
+        const parsed = parseStructuredCellEntry(combinedText, defaultRoom, subjectMap, facultyLegend);
         const mergedGroupId = `grp-${pageNumber}-${dayBand.day}-${crypto.randomUUID().slice(0, 6)}`;
         const bbox: NormalizedBoundingBox = {
-          x: Math.max(0, line.xLeft / pageWidth),
+          x: Math.max(0, Math.min(spanLeft, line.xLeft) / pageWidth),
           y: Math.max(0, (line.y - 10) / pageHeight),
-          width: Math.min(1, Math.max(20, line.xRight - line.xLeft) / pageWidth),
+          width: Math.min(1, Math.max(20, Math.max(spanRight, line.xRight) - Math.min(spanLeft, line.xLeft)) / pageWidth),
           height: Math.min(1, 22 / pageHeight),
         };
 
@@ -1895,7 +2174,7 @@ function extractSlotsFromStandardGrid(params: {
             startTime: normalizeTimeStr(colMeta?.startTime || defTime.startTime),
             endTime: normalizeTimeStr(colMeta?.endTime || defTime.endTime),
             sourcePage: pageNumber,
-            rawCellText: line.text,
+            rawCellText: combinedText,
             boundingBox: bbox,
             spanPeriods: spanCols.length,
             mergedGroupId,
@@ -1918,12 +2197,20 @@ function extractSlotsFromStandardGrid(params: {
       if (colItems.length === 0) continue;
 
       const lines = groupItemsIntoVisualLines(colItems, 4.5);
-      // Merge wrapped continuation lines like "T1/BSM-110/UF/TL-" + "206"
+      // Merge wrapped continuation lines like "T1/BSM-110/UF/TL-" + "206", "T2/BHS-152/TL-" + "203/SG", or "T2/BHS151/TL20" + "2GY"
       const mergedLines: TextLineGroup[] = [];
       for (const line of lines) {
         const prev = mergedLines[mergedLines.length - 1];
-        if (prev && /-$|\/$/.test(prev.text.trim()) && line.y - prev.y <= 15 && !/^(L\b|T\d|P\/)/i.test(line.text)) {
-          prev.text = `${prev.text.trim()}${line.text.trim()}`;
+        const prevTrim = prev ? prev.text.trim() : "";
+        const lineTrim = line.text.trim();
+        const isSplitTokenWrap =
+          prev &&
+          line.y - prev.y <= 16 &&
+          !/^(L\b|T\s*\/?\s*\d|P\s*\/)/i.test(lineTrim) &&
+          (/-$|\/$/.test(prevTrim) ||
+            (/(?:TL|CL|LH|LT|CH|CR|BB|ITRC)-?\d{1,2}$/i.test(prevTrim) && /^\d/.test(lineTrim)));
+        if (prev && isSplitTokenWrap) {
+          prev.text = `${prevTrim}${lineTrim}`;
           prev.xLeft = Math.min(prev.xLeft, line.xLeft);
           prev.xRight = Math.max(prev.xRight, line.xRight);
           prev.items.push(...line.items);
@@ -1939,7 +2226,7 @@ function extractSlotsFromStandardGrid(params: {
         const curSubCode = findSubjectCodeInText(line.text, subjectMap);
         const looksLikeNewSubjectStart =
           /^L\s+[A-Z]{2,5}-?[A-Z]?\d{2,4}/i.test(line.text) ||
-          /^(T\s*[1-4]?\s*\/|P\s*\/\s*[1-4])/i.test(line.text) ||
+          /^(T\s*\/?\s*[1-4]?|P\s*\/\s*[1-4])/i.test(line.text) ||
           (Boolean(curSubCode) && !isRoomCodeToken(line.text.trim()));
 
         const prevText = prevBlock ? prevBlock.map((l) => l.text).join(" ") : "";
@@ -1949,7 +2236,7 @@ function extractSlotsFromStandardGrid(params: {
           cellEntries.push([line]);
         } else if (looksLikeNewSubjectStart && prevSubCode && curSubCode && curSubCode !== prevSubCode) {
           cellEntries.push([line]);
-        } else if (prevSubCode && line.y - prevBlock[prevBlock.length - 1].y > 16 && /^(L\b|T[1-4]|P\/[1-4])/i.test(line.text)) {
+        } else if (prevSubCode && line.y - prevBlock[prevBlock.length - 1].y > 16 && /^(L\b|T\s*\/?\s*[1-4]|P\s*\/\s*[1-4])/i.test(line.text)) {
           cellEntries.push([line]);
         } else {
           prevBlock.push(line);
@@ -2212,6 +2499,10 @@ export function validateUniversityPdfImport(
   const nextIssueId = () => `iss-${issueCounter++}`;
   const seenScopePages = new Map<string, number>();
 
+  const maxStandardGridDays = enrichedTimetables
+    .filter((t) => t.layoutType === "standard_grid" && t.slots.length > 0)
+    .reduce((mx, t) => Math.max(mx, new Set(t.slots.map((s) => s.day)).size), 0);
+
   for (const tt of enrichedTimetables) {
     // 1. Existing database/static match check
     const dbMatch = existingVersions.find(
@@ -2329,18 +2620,22 @@ export function validateUniversityPdfImport(
       }
     }
 
-    // 3. Partial schedule detection
+    // 3. Partial / incomplete schedule safeguard — never allow incomplete schedules to use REPLACE_SCOPE
     const distinctDays = new Set(tt.slots.map((s) => s.day));
-    tt.isPartialSchedule = tt.slots.length > 0 && (tt.slots.length < 10 || distinctDays.size < 4);
+    const missingExpectedSaturday = maxStandardGridDays >= 6 && distinctDays.size < 6;
+    const missingGridLegend = tt.layoutType === "standard_grid" && tt.slots.length > 0 && tt.subjects.length === 0;
+    tt.isPartialSchedule =
+      tt.slots.length > 0 &&
+      (tt.slots.length < 10 ||
+        distinctDays.size < 5 ||
+        (tt.layoutType === "standard_grid" && (missingExpectedSaturday || missingGridLegend)));
     if (tt.isPartialSchedule) {
-      if (tt.existingMatch) {
-        tt.importMode = "MERGE_PARTIAL";
-      }
+      tt.importMode = "MERGE_PARTIAL";
       issues.push({
         id: nextIssueId(),
         severity: "warning",
         category: "partial",
-        message: `Page ${tt.pageNumber} (${tt.branchCode} ${tt.section}) looks like a partial schedule (${tt.slots.length} slots across ${distinctDays.size} days). Verify whether to merge or replace existing active schedule.`,
+        message: `Page ${tt.pageNumber} (${tt.branchCode} ${tt.section}) looks like an incomplete or partial schedule (${tt.slots.length} slots across ${distinctDays.size} days${missingGridLegend ? ", legend missing" : ""}). Defaulted to MERGE_PARTIAL to prevent accidental destructive replacement.`,
         timetableId: tt.id,
         pageNumber: tt.pageNumber,
       });
@@ -2364,9 +2659,7 @@ export function validateUniversityPdfImport(
         });
       }
 
-      const isNonAcademicCode = /^(LIBRARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY)$/i.test(
-        slot.subjectCode || ""
-      );
+      const isNonAcademicCode = isNonAcademicSlotCode(slot.subjectCode || "");
 
       if (!slot.subjectName || !slot.subjectName.trim() || slot.subjectName === slot.subjectCode) {
         issues.push({
@@ -2490,9 +2783,7 @@ export function validateUniversityPdfImport(
         });
       } else if (slot.batch !== "ALL" && exactSlotMap.has(allKey)) {
         const existing = exactSlotMap.get(allKey)!;
-        const isExistingActivity = /^(LIBRARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY)$/i.test(
-          existing.subjectCode || ""
-        );
+        const isExistingActivity = isNonAcademicSlotCode(existing.subjectCode || "");
         issues.push({
           id: nextIssueId(),
           severity: isExistingActivity ? "warning" : "error",
@@ -2510,7 +2801,10 @@ export function validateUniversityPdfImport(
 
       // Record room occupancy for cross-class conflict check (physical room cannot host two classes at the same time)
       const cleanRoom = (slot.room || "").trim().toUpperCase();
-      if (cleanRoom && !["TBD", "ROOM-TBD", "PHYSICS LAB", "CHEMISTRY LAB", "MICRO LAB", "LIBRARY"].includes(cleanRoom)) {
+      if (
+        cleanRoom &&
+        !["TBD", "ROOM-TBD", "PHYSICS LAB", "CHEMISTRY LAB", "MICRO LAB", "LIBRARY", "ACTIVITY / CSA"].includes(cleanRoom)
+      ) {
         const rKey = `${slot.day}|P${slot.period}|${cleanRoom}`;
         const list = roomOccupancy.get(rKey) || [];
         list.push({ tt, slot });
@@ -2538,9 +2832,7 @@ export function validateUniversityPdfImport(
           (other) => other.id !== slot.id && other.day === slot.day && other.period === slot.period && other.batch !== "ALL"
         );
         if (batchConflict && !issues.some((i) => i.category === "batch" && i.slotId === slot.id)) {
-          const isActivity = /^(LIBRARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY)$/i.test(
-            slot.subjectCode || ""
-          );
+          const isActivity = isNonAcademicSlotCode(slot.subjectCode || "");
           issues.push({
             id: nextIssueId(),
             severity: isActivity ? "warning" : "error",
@@ -2693,6 +2985,254 @@ export function validateUniversityPdfImport(
 }
 
 // -----------------------------------------------------------------------------
+// Cross-Page Continuation & Tight Header Boundary Helpers
+// -----------------------------------------------------------------------------
+
+interface ActiveGridContinuationState {
+  tt: ExtractedPdfTimetable;
+  columns: PeriodColumnAnchor[];
+  dayLabelMaxX: number;
+  lastExtractedDay?: string;
+}
+
+function findGridHeaderStartY(
+  textItems: PositionedTextItem[],
+  minSearchY: number,
+  gridHeaderY: number
+): number {
+  const aboveItems = textItems.filter((it) => it.y >= minSearchY && it.y < gridHeaderY - 1);
+  if (aboveItems.length === 0) return Math.max(minSearchY, gridHeaderY - 48);
+
+  const lines = groupItemsIntoVisualLines(aboveItems, 5.0).sort((a, b) => b.y - a.y);
+  let topY = gridHeaderY - 4;
+  let lastMatchedY = gridHeaderY;
+
+  for (const line of lines) {
+    const txt = line.text.trim();
+    if (!txt) continue;
+    // Hard stops separating a prior grid or footer from this grid's header block
+    if (/O\/C\s*Timetable|Dean\s*UGS/i.test(txt)) break;
+    if (/^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\b/i.test(txt)) break;
+    if (/\b(?:THEORY(?:\s+AND\s+PRACTICAL)?|PRACTICAL)\b/i.test(txt)) break;
+    if (gridHeaderY - line.y > 115) break;
+    if (lastMatchedY - line.y > 70) break;
+
+    const looksLikeHeaderMeta =
+      /M\.M\.M\.|University|Institute|Timetable|Session\s*20\d{2}|Branch\s*:|Sem(?:ester)?\s*:|Year\s*:|Room\s*(?:No\.?|Number)?|SEC(?:TION)?\s*[-:\s]*[A-E]|B\.?\s*Tech|B\.?\s*Pharm|BBA|Computer|Engineering/i.test(
+        txt
+      );
+    if (!looksLikeHeaderMeta) break;
+
+    topY = Math.min(topY, line.y - 4);
+    lastMatchedY = line.y;
+  }
+
+  return Math.max(minSearchY, topY);
+}
+
+function findContinuationLegendBoundaryY(
+  items: PositionedTextItem[],
+  dayLabelMaxX: number,
+  fallbackBottomY: number
+): number {
+  const lines = groupItemsIntoVisualLines(items, 5.0);
+  let lastWeekdayY = -1;
+  for (const line of lines) {
+    if (line.items.some((it) => it.x <= dayLabelMaxX + 8 && /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)$/i.test(it.str.trim()))) {
+      lastWeekdayY = Math.max(lastWeekdayY, line.y);
+    }
+  }
+
+  for (const line of lines) {
+    if (lastWeekdayY >= 0 && line.y <= lastWeekdayY + 12) continue;
+    const txt = line.text.trim();
+    if (/^O\/C\s*Timetable|^Dean\s*UGS/i.test(txt)) {
+      return Math.min(fallbackBottomY, line.y - 3);
+    }
+    const hasLeftCode = line.items.some(
+      (it) => it.x < 100 && /^[A-Z]{2,5}[-\s]?[A-Z]?\d{2,4}[A-Z]{0,2}$/.test(it.str.trim().replace(/:$/, "")) && !isRoomCodeToken(it.str)
+    );
+    const hasSwappedTypeAndCode =
+      /\b(?:THEORY(?:\s+AND\s+PRACTICAL)?|PRACTICAL)\b/i.test(txt) &&
+      line.items.some((it) => it.x < 310 && /^[A-Z]{2,5}[-\s]?[A-Z]?\d{2,4}[A-Z]{0,2}$/.test(it.str.trim()) && !isRoomCodeToken(it.str));
+    const hasColonLegend = /^[A-Z]{2,5}[-\s]?[A-Z]?\d{2,4}[A-Z]{0,2}\s*[:\-–]\s+.+$/i.test(txt);
+    const looksLikeStandaloneFacLegend =
+      lastWeekdayY < 0 &&
+      (/\([A-Z]{2,6}\)/.test(txt) || /^[A-Z]{2,5}\s*[=\-]\s*(?:Dr|Prof|Mr|Ms|Mrs)/i.test(txt)) &&
+      !/\b(?:TL|CL|ITRC|LAB)-\d/i.test(txt) &&
+      !/^P\s*\/\s*[1-4]|^T\s*\/?\s*[1-4]/i.test(txt);
+
+    if (hasLeftCode || hasSwappedTypeAndCode || hasColonLegend || looksLikeStandaloneFacLegend) {
+      return Math.min(fallbackBottomY, line.y - 3);
+    }
+  }
+
+  return fallbackBottomY;
+}
+
+function buildSubjectMapFromList(subjects: TimetableSubject[]): Map<string, TimetableSubject> {
+  const m = new Map<string, TimetableSubject>();
+  for (const s of subjects) {
+    m.set(s.code, s);
+    m.set(normalizeCodeKey(s.code), s);
+  }
+  return m;
+}
+
+function reEnrichTimetableSlotsFromLegend(tt: ExtractedPdfTimetable) {
+  const subjectMap = buildSubjectMapFromList(tt.subjects);
+  for (const slot of tt.slots) {
+    const parsed = parseStructuredCellEntry(
+      slot.rawCellText || slot.subjectCode || "",
+      tt.room,
+      subjectMap,
+      tt.facultyLegend
+    );
+    if (parsed.subjectCode) {
+      slot.subjectCode = parsed.subjectCode;
+      slot.subjectName = parsed.subjectName;
+    }
+    if (parsed.faculty) {
+      slot.faculty = parsed.faculty;
+    }
+    slot.confidence = parsed.confidence;
+    slot.needsReview = parsed.needsReview || parsed.incompatibleBatch;
+    slot.reviewReason = parsed.incompatibleBatch
+      ? `Incompatible batch "${parsed.batch}" extracted from "${slot.rawCellText}".`
+      : parsed.reviewReason;
+  }
+  const batchesFound = Array.from(
+    new Set(tt.slots.map((s) => s.batch).filter((b) => b && b !== "ALL"))
+  ).sort();
+  if (batchesFound.length > 0) {
+    tt.batches = batchesFound;
+  }
+  tt.requiresManualReview =
+    tt.scopeConfidence === "low" ||
+    tt.slots.length === 0 ||
+    tt.slots.some((s) => s.needsReview);
+}
+
+function stitchContinuationSegmentIntoPreviousGrid(params: {
+  state: ActiveGridContinuationState;
+  pageNumber: number;
+  pageWidth: number;
+  pageHeight: number;
+  regionItems: PositionedTextItem[];
+  vectorBoxes: VectorRectBox[];
+  hLines: { y: number; x1: number; x2: number }[];
+  vLines: { x: number; y1: number; y2: number }[];
+}): number {
+  const { state, pageNumber, pageWidth, pageHeight, regionItems, vectorBoxes, hLines, vLines } = params;
+  const { tt, columns, dayLabelMaxX } = state;
+  if (regionItems.length === 0) return 0;
+
+  const regionMaxY = Math.max(...regionItems.map((i) => i.y + i.height)) + 5;
+  const legendStartY = findContinuationLegendBoundaryY(regionItems, dayLabelMaxX, regionMaxY);
+
+  const legendItems = regionItems.filter((it) => it.y >= legendStartY);
+  const { subjects: newSubjs, facultyLegend: newFac } = parsePageLegend(legendItems);
+
+  for (const s of newSubjs) {
+    if (!tt.subjects.some((existing) => normalizeCodeKey(existing.code) === normalizeCodeKey(s.code))) {
+      tt.subjects.push(s);
+    }
+  }
+  for (const [abbr, name] of Object.entries(newFac)) {
+    if (!tt.facultyLegend[abbr]) {
+      tt.facultyLegend[abbr] = name;
+    }
+  }
+
+  const enrichedSubjectMap = buildSubjectMapFromList(tt.subjects);
+  const gridOnlyItems = regionItems.filter((it) => it.y < legendStartY);
+  const dayRows = detectDayRows(
+    gridOnlyItems,
+    dayLabelMaxX,
+    -1,
+    legendStartY,
+    hLines,
+    pageWidth
+  );
+
+  // Extract continuation slots (including orphaned tail above dayRows[0].yTop mapped to state.lastExtractedDay)
+  let addedCount = 0;
+  let updatedTailCount = 0;
+  if (dayRows.length > 0 || gridOnlyItems.length > 0) {
+    const newSlots =
+      dayRows.length > 0
+        ? extractSlotsFromStandardGrid({
+            pageNumber,
+            pageWidth,
+            pageHeight,
+            gridItems: gridOnlyItems,
+            vectorBoxes,
+            vLines,
+            columns,
+            dayRows,
+            orphanTailDay: state.lastExtractedDay,
+            defaultRoom: tt.room,
+            subjectMap: enrichedSubjectMap,
+            facultyLegend: tt.facultyLegend,
+          })
+        : [];
+
+    for (const ns of newSlots) {
+      // Skip duplicate boundary-split repeat of the exact same class already captured at bottom of previous page
+      const isCrossPageRepeat = tt.slots.some(
+        (ex) =>
+          ex.sourcePage !== pageNumber &&
+          ex.day === ns.day &&
+          ex.period === ns.period &&
+          ex.batch.toUpperCase() === ns.batch.toUpperCase() &&
+          ex.subjectCode &&
+          ns.subjectCode &&
+          normalizeCodeKey(ex.subjectCode) === normalizeCodeKey(ns.subjectCode)
+      );
+      if (isCrossPageRepeat) continue;
+
+      // If ns is a wrapped tail fragment (no subjectCode) on a boundary day (like orphan Monday tail or repeated Thursday tail),
+      // merge it onto an existing parent slot in that exact (day, period) rather than adding an orphan empty-code slot!
+      if (!ns.subjectCode) {
+        const candidates = tt.slots.filter(
+          (ex) => ex.sourcePage !== pageNumber && ex.day === ns.day && ex.period === ns.period
+        );
+        const parentSlot =
+          candidates.find((ex) => /[-/]\s*$/.test(ex.rawCellText || "")) ||
+          (candidates.length === 1 ? candidates[0] : undefined);
+        if (parentSlot) {
+          const tail = (ns.rawCellText || "").trim();
+          const base = (parentSlot.rawCellText || "").trim();
+          if (tail && !base.includes(tail)) {
+            parentSlot.rawCellText = /[-/]$/.test(base) ? `${base}${tail}` : `${base} ${tail}`;
+            updatedTailCount++;
+          }
+          continue;
+        }
+      }
+
+      tt.slots.push(ns);
+      addedCount++;
+    }
+
+    if (dayRows.length > 0) {
+      state.lastExtractedDay = dayRows[dayRows.length - 1].day;
+    }
+  }
+
+  const contributedContent =
+    addedCount > 0 ||
+    updatedTailCount > 0 ||
+    newSubjs.length > 0 ||
+    Object.keys(newFac).length > 0;
+  if (contributedContent && !tt.pageNumbers.includes(pageNumber)) {
+    tt.pageNumbers.push(pageNumber);
+  }
+  reEnrichTimetableSlotsFromLegend(tt);
+  return addedCount;
+}
+
+// -----------------------------------------------------------------------------
 // Main Entry Point: Extract University-Wide Timetables from PDF Buffer
 // -----------------------------------------------------------------------------
 
@@ -2728,6 +3268,7 @@ export async function extractUniversityPdfTimetables(
 
   const pageStatuses: PdfPageExtractionStatus[] = [];
   const extractedTimetables: ExtractedPdfTimetable[] = [];
+  let lastGridState: ActiveGridContinuationState | null = null;
 
   options.onProgress?.({
     stage: "loading",
@@ -2747,6 +3288,7 @@ export async function extractUniversityPdfTimetables(
 
       // Case 1: Scanned / Image-Only page
       if (textItems.length < 4 && hasImages) {
+        lastGridState = null;
         const scannedTt: ExtractedPdfTimetable = {
           id: `pdf-tt-p${pageNum}-scanned`,
           pageNumber: pageNum,
@@ -2808,34 +3350,59 @@ export async function extractUniversityPdfTimetables(
         }
 
         if (headerRows.length > 0) {
+          let prefixEntriesAdded = 0;
+          const firstHdrStartY = findGridHeaderStartY(textItems, 0, headerRows[0].y);
+
+          // If there is an orphan grid tail / legend continuation above grid 0, stitch it into the preceding timetable!
+          if (lastGridState && firstHdrStartY > 18) {
+            const prefixItems = textItems.filter((it) => it.y < firstHdrStartY);
+            const prefixHasOwnBranch = prefixItems.some((it) => /\bBranch\s*:/i.test(it.str));
+            if (prefixItems.length > 0 && !prefixHasOwnBranch) {
+              prefixEntriesAdded = stitchContinuationSegmentIntoPreviousGrid({
+                state: lastGridState,
+                pageNumber: pageNum,
+                pageWidth,
+                pageHeight,
+                regionItems: prefixItems,
+                vectorBoxes,
+                hLines: features.hLines,
+                vLines: features.vLines,
+              });
+            }
+          }
+
+          let prevGridEndY = firstHdrStartY;
           for (let gIdx = 0; gIdx < headerRows.length; gIdx++) {
             const hdr = headerRows[gIdx];
-            const prevGridBottomY = gIdx === 0 ? 0 : headerRows[gIdx - 1].y + 200;
-            const nextGridHeaderY = gIdx < headerRows.length - 1 ? headerRows[gIdx + 1].y - 60 : pageHeight;
+            const hdrStartY = gIdx === 0 ? firstHdrStartY : findGridHeaderStartY(textItems, prevGridEndY, hdr.y);
+            const nextHdrStartY =
+              gIdx < headerRows.length - 1
+                ? findGridHeaderStartY(textItems, hdr.y + 40, headerRows[gIdx + 1].y)
+                : pageHeight;
 
             const columns = detectPeriodColumns(hdr.items, pageWidth);
             const dayLabelMaxX = Math.max(70, (columns[0]?.xLeft ?? 75) + 12);
-            const scopedItems = textItems.filter((it) => it.y >= prevGridBottomY && it.y <= nextGridHeaderY);
+            const scopedItems = textItems.filter((it) => it.y >= hdrStartY && it.y <= nextHdrStartY);
             const dayRows = detectDayRows(
               scopedItems,
               dayLabelMaxX,
               hdr.y,
-              nextGridHeaderY,
+              nextHdrStartY,
               features.hLines,
               pageWidth
             );
 
-            // Header scope items sit above hdr.y
+            // Header scope items sit strictly inside this grid's own header metadata block (no prior-grid bleed!)
             const headerScopeItems = textItems.filter(
-              (it) => it.y >= prevGridBottomY && it.y < hdr.y - 2
+              (it) => it.y >= hdrStartY && it.y < hdr.y - 2
             );
             const scope = parseHeaderScope(headerScopeItems, textItems);
 
-            // Legend items sit below the Saturday row (or right at the detected legend start)
+            // Legend items sit below the Saturday / last day row up to nextHdrStartY
             const lastDayBottomY =
               dayRows.length > 0 ? dayRows[dayRows.length - 1].yBottom : hdr.y + 260;
             const legendItems = textItems.filter(
-              (it) => it.y >= lastDayBottomY && it.y <= nextGridHeaderY
+              (it) => it.y >= lastDayBottomY && it.y <= nextHdrStartY
             );
             const { subjects, subjectMap, facultyLegend } = parsePageLegend(legendItems);
 
@@ -2845,12 +3412,15 @@ export async function extractUniversityPdfTimetables(
               pageHeight,
               gridItems: scopedItems,
               vectorBoxes,
+              vLines: features.vLines,
               columns,
               dayRows,
               defaultRoom: scope.room,
               subjectMap,
               facultyLegend,
             });
+
+            prevGridEndY = nextHdrStartY;
 
             const batchesFound = Array.from(
               new Set(slots.map((s) => s.batch).filter((b) => b && b !== "ALL"))
@@ -2894,11 +3464,18 @@ export async function extractUniversityPdfTimetables(
             };
 
             extractedTimetables.push(tt);
+            lastGridState = {
+              tt,
+              columns,
+              dayLabelMaxX,
+              lastExtractedDay: dayRows.length > 0 ? dayRows[dayRows.length - 1].day : undefined,
+            };
           }
 
-          const pageSlots = extractedTimetables
-            .filter((t) => t.pageNumber === pageNum)
-            .reduce((acc, t) => acc + t.slots.length, 0);
+          const pageSlots =
+            extractedTimetables
+              .filter((t) => t.pageNumber === pageNum)
+              .reduce((acc, t) => acc + t.slots.length, 0) + prefixEntriesAdded;
           const needsRev = extractedTimetables.some(
             (t) => t.pageNumber === pageNum && t.requiresManualReview
           );
@@ -2913,6 +3490,49 @@ export async function extractUniversityPdfTimetables(
             pageHeight,
           });
         } else {
+          // Before falling back to transposed/tabular/unrecognized, check if this page is a headerless continuation
+          // (e.g. Tue-Sat / Saturday / Legend overflow pages 5, 13, 19) of the preceding standard grid!
+          const topText = textItems.slice(0, Math.min(20, textItems.length)).map((i) => i.str).join(" ");
+          const hasExplicitBranchHeader = /\bBranch\s*:/i.test(topText);
+          const hasContinuationWeekdays = textItems.some(
+            (it) =>
+              it.x < (lastGridState?.dayLabelMaxX ?? 85) + 10 &&
+              /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)$/i.test(it.str.trim())
+          );
+          const hasContinuationLegend = textItems.some((it) =>
+            /^O\/C\s*Timetable|^[A-Z]{2,5}-?\d{2,4}$/i.test(it.str.trim())
+          );
+
+          if (
+            lastGridState &&
+            !hasExplicitBranchHeader &&
+            (hasContinuationWeekdays || hasContinuationLegend)
+          ) {
+            const added = stitchContinuationSegmentIntoPreviousGrid({
+              state: lastGridState,
+              pageNumber: pageNum,
+              pageWidth,
+              pageHeight,
+              regionItems: textItems,
+              vectorBoxes,
+              hLines: features.hLines,
+              vLines: features.vLines,
+            });
+            pageStatuses.push({
+              pageNumber: pageNum,
+              status: lastGridState.tt.requiresManualReview ? "manual_review" : "parsed",
+              timetablesDetected: 0,
+              entriesExtracted: added,
+              isScanned: false,
+              message: `Continuation rows & legend merged into ${lastGridState.tt.branchCode} ${lastGridState.tt.section} (started Page ${lastGridState.tt.pageNumber}).`,
+              pageWidth,
+              pageHeight,
+            });
+            continue;
+          }
+
+          lastGridState = null;
+
           // Case 3: Check Transposed Grid (Days across top, Periods vertical) before Tabular fallback
           const headerScopeItems = textItems.slice(0, Math.min(20, textItems.length));
           const scope = parseHeaderScope(headerScopeItems, textItems);

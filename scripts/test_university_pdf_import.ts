@@ -1828,6 +1828,291 @@ async function runTests() {
     console.log("  SKIP: Real 20-page PDF attachment not present on disk.");
   }
 
+  // -------------------------------------------------------------------------
+  // TEST 5: Multi-Page Stitching, Header Bleed Guard, Incomplete Safeguard,
+  //         Swapped Legend, Tutorial/Lab/Room Fixes & 21-Page MMMUT PDF Regression
+  // -------------------------------------------------------------------------
+  // 5A. Synthetic Cross-Page Stitching + Header Room Bleed Guard + Incomplete Safeguard
+  const splitPage1Texts: PdfDrawText[] = [
+    { x: 250, y: 560, text: "Session 2025-26 (Even sem)", fontSize: 10 },
+    { x: 40, y: 540, text: "Branch: B.Tech (Civil Engineering) Sem: II SEC-B TL-206", fontSize: 10, bold: true },
+    { x: 40, y: 515, text: "Day/Period", bold: true },
+    { x: 110, y: 515, text: "I (9.30-10.20)", bold: true },
+    { x: 245, y: 515, text: "II (10.20-11.10)", bold: true },
+    { x: 380, y: 515, text: "III (11.10-12.00)", bold: true },
+    { x: 515, y: 515, text: "IV (12.00-12.50)", bold: true },
+    { x: 45, y: 465, text: "Monday", bold: true },
+    { x: 110, y: 472, text: "L BSM-160" },
+    { x: 245, y: 472, text: "L BEE-160" },
+    { x: 380, y: 472, text: "ECA-II CSA" },
+    { x: 515, y: 472, text: "LIBARY" },
+  ];
+  const splitPage2Texts: PdfDrawText[] = [
+    // Orphan tail for Monday + Tuesday..Saturday continuation without Day/Period header + Legend (including "(AKPE)")
+    { x: 110, y: 575, text: "SL TL-206" },
+    { x: 45, y: 540, text: "Tuesday", bold: true },
+    { x: 110, y: 540, text: "T/2/BHS-152/TL206/SG" },
+    { x: 245, y: 540, text: "T1 BIT-159 TB TL-115" },
+    { x: 380, y: 540, text: "P/1/BCS-160/Dr SS/TRC-01" },
+    { x: 45, y: 495, text: "Wednesday", bold: true },
+    { x: 110, y: 495, text: "L BSM-160 SL TL-206" },
+    { x: 45, y: 450, text: "Thursday", bold: true },
+    { x: 110, y: 450, text: "L BEE-160 PT TL-206" },
+    { x: 45, y: 405, text: "Friday", bold: true },
+    { x: 110, y: 405, text: "L BHS-152 SG TL-206" },
+    { x: 45, y: 360, text: "Saturday", bold: true },
+    { x: 110, y: 360, text: "L BSM-160 SL TL-206" },
+    // Swapped legend arrangement (Subject Name | Code | Type | L T P | Faculty with (AKPE) and =)
+    { x: 40, y: 290, text: "Engineering Mathematics II" },
+    { x: 220, y: 290, text: "BSM-160" },
+    { x: 300, y: 290, text: "THEORY" },
+    { x: 430, y: 290, text: "3 1 0" },
+    { x: 480, y: 290, text: "Dr. Sajjan Lal (SL) & Dr Anil Kumar Pal (AKPE)" },
+    { x: 40, y: 270, text: "Basic Electrical Engineering" },
+    { x: 220, y: 270, text: "BEE-160" },
+    { x: 300, y: 270, text: "THEORY" },
+    { x: 430, y: 270, text: "3 0 2" },
+    { x: 480, y: 270, text: "PT = Prof. P. Tiwari" },
+    { x: 40, y: 250, text: "Technical Writing" },
+    { x: 220, y: 250, text: "BHS-152" },
+    { x: 300, y: 250, text: "THEORY" },
+    { x: 430, y: 250, text: "2 1 2" },
+    { x: 480, y: 250, text: "SG-DR.SHIVANGI GAUTAM" },
+  ];
+  const splitPage3Texts: PdfDrawText[] = [
+    // Prefix tail from an overlapping TL-109 table above a brand new SEC-C header (must NOT bleed TL-109 into TL-201!)
+    { x: 110, y: 580, text: "L BCS-160 TL-109" },
+    { x: 45, y: 555, text: "O/C Timetable" },
+    { x: 250, y: 515, text: "Session 2025-26 (Even sem)" },
+    { x: 40, y: 495, text: "Branch: B.Tech (Computer Sc. & Engineering) Sem: II TL-201 SEC-C", bold: true },
+    { x: 40, y: 470, text: "Day/Period", bold: true },
+    { x: 110, y: 470, text: "I (9.30-10.20)", bold: true },
+    { x: 245, y: 470, text: "II (10.20-11.10)", bold: true },
+    { x: 380, y: 470, text: "III (11.10-12.00)", bold: true },
+    { x: 515, y: 470, text: "IV (12.00-12.50)", bold: true },
+    { x: 45, y: 425, text: "Monday", bold: true },
+    { x: 110, y: 425, text: "L BSM-160" },
+    { x: 45, y: 385, text: "Tuesday", bold: true },
+    { x: 110, y: 385, text: "L BSM-160" },
+    { x: 45, y: 345, text: "Wednesday", bold: true },
+    { x: 110, y: 345, text: "L BSM-160" },
+    { x: 45, y: 305, text: "Thursday", bold: true },
+    { x: 110, y: 305, text: "L BSM-160" },
+  ];
+
+  const syntheticFixesPdf = buildSyntheticPdf([
+    {
+      texts: splitPage1Texts,
+      lines: [
+        { x1: 35, y1: 500, x2: 640, y2: 500 },
+        { x1: 35, y1: 445, x2: 640, y2: 445 },
+      ],
+    },
+    {
+      texts: splitPage2Texts,
+      lines: [
+        { x1: 35, y1: 560, x2: 640, y2: 560 },
+        { x1: 35, y1: 520, x2: 640, y2: 520 },
+        { x1: 35, y1: 475, x2: 640, y2: 475 },
+        { x1: 35, y1: 430, x2: 640, y2: 430 },
+        { x1: 35, y1: 385, x2: 640, y2: 385 },
+        { x1: 35, y1: 340, x2: 640, y2: 340 },
+      ],
+    },
+    {
+      texts: splitPage3Texts,
+      lines: [
+        { x1: 35, y1: 455, x2: 640, y2: 455 },
+        { x1: 35, y1: 405, x2: 640, y2: 405 },
+        { x1: 35, y1: 365, x2: 640, y2: 365 },
+        { x1: 35, y1: 325, x2: 640, y2: 325 },
+        { x1: 35, y1: 285, x2: 640, y2: 285 },
+      ],
+    },
+  ]);
+
+  const synFixPreview = await extractUniversityPdfTimetables(syntheticFixesPdf, {
+    fileName: "synthetic_fixes.pdf",
+    fileSizeBytes: syntheticFixesPdf.length,
+    existingVersions: [],
+  });
+
+  // Assert no bogus AKPE/UNKNOWN grid emitted for continuation page 2
+  assert.equal(synFixPreview.timetables.length, 2, "Continuation page 2 stitched into CE SEC-B cleanly (2 scopes total, no AKPE)");
+  assert.ok(!synFixPreview.timetables.some((t) => t.branchCode === "AKPE" || !t.branchCode), "No bogus AKPE or empty branch created");
+
+  const stitchedCeB = synFixPreview.timetables.find((t) => t.branchCode === "CE" && t.section === "SEC-B")!;
+  assert.deepEqual(stitchedCeB.pageNumbers, [1, 2], "CE SEC-B tracks stitched pageNumbers [1, 2]");
+  assert.equal(stitchedCeB.subjects.length, 3, "Swapped legend columns on continuation page parsed all 3 subjects");
+  assert.equal(stitchedCeB.importMode, "REPLACE_SCOPE", "Complete 6-day Mon-Sat schedule with legend eligible for REPLACE_SCOPE");
+
+  // Re-enriched Monday P1 slot inherits SL faculty + swapped legend subject name
+  const ceMonP1 = stitchedCeB.slots.find((s) => s.day === "Monday" && s.period === 1)!;
+  assert.equal(ceMonP1.subjectName, "Engineering Mathematics II");
+  assert.ok(ceMonP1.faculty?.includes("Dr. Sajjan Lal"), `Expected SL re-enrichment on stitched tail, got ${ceMonP1.faculty}`);
+
+  // ECA-II CSA and LIBARY recognized non-blocking without academic subject errors
+  const ceMonP3 = stitchedCeB.slots.find((s) => s.day === "Monday" && s.period === 3)!;
+  const ceMonP4 = stitchedCeB.slots.find((s) => s.day === "Monday" && s.period === 4)!;
+  assert.equal(ceMonP3.subjectCode, "ECA-II");
+  assert.equal(ceMonP4.subjectCode, "LIBRARY");
+  assert.equal(synFixPreview.issues.filter((i) => i.timetableId === stitchedCeB.id && i.severity === "error").length, 0);
+
+  // Tutorial T/2 batch -> P2, space tutorial T1 -> Tutorial, /TRC-01 -> ITRC-01, TL206 -> TL-206
+  const tueT2 = stitchedCeB.slots.find((s) => s.day === "Tuesday" && s.period === 1)!;
+  assert.equal(tueT2.category, "Tutorial");
+  assert.equal(tueT2.batch, "P2", "T/2/ must normalize to P2, not P1");
+  assert.equal(tueT2.room, "TL-206", "TL206 must normalize to TL-206");
+  const tueSpaceTut = stitchedCeB.slots.find((s) => s.day === "Tuesday" && s.period === 2)!;
+  assert.equal(tueSpaceTut.category, "Tutorial", "T1 BIT-159 must be classified as Tutorial");
+  assert.ok(!/\bT1\b/.test(tueSpaceTut.faculty || ""), `Faculty should not contain T1 prefix: ${tueSpaceTut.faculty}`);
+  const tueItrc = stitchedCeB.slots.find((s) => s.day === "Tuesday" && s.period === 3)!;
+  assert.equal(tueItrc.room, "ITRC-01", "/TRC-01 must normalize to ITRC-01 without hardcoded lab override");
+
+  // Header bleed guard & Incomplete schedule safeguard on Grid 2 (Page 3 CSE SEC-C Mon-Thu only, 0 legend -> MUST be MERGE_PARTIAL!)
+  const partialCseC = synFixPreview.timetables.find((t) => t.branchCode === "CSE" && t.section === "SEC-C")!;
+  assert.equal(partialCseC.room, "TL-201", "CSE SEC-C must keep TL-201 and not bleed TL-109 from above header");
+  assert.equal(partialCseC.isPartialSchedule, true, "Incomplete 4-day legend-less grid must be marked isPartialSchedule");
+  assert.equal(partialCseC.importMode, "MERGE_PARTIAL", "Incomplete schedule must NEVER default to REPLACE_SCOPE");
+
+  console.log("  PASS: Synthetic cross-page stitching, header bleed guard, swapped legend, tutorials, ECA/LIBARY, ITRC-01 & MERGE_PARTIAL safeguard");
+
+  // 5B. Ground-Truth 21-Page MMMUT PDF (sy_191225061555.pdf) Comprehensive Regression Suite
+  const mm21Path =
+    "C:/Users/Shubh Pandey/.gemini/antigravity/brain/bc1d9168-53cb-42bf-b39e-cb48eca86f6b/.user_uploaded/media_1796243399793_29006c40.pdf";
+  if (fs.existsSync(mm21Path)) {
+    const mmBuf = fs.readFileSync(mm21Path);
+    const mmPrev = await extractUniversityPdfTimetables(mmBuf, {
+      fileName: "sy_191225061555.pdf",
+      fileSizeBytes: mmBuf.length,
+      existingVersions: [],
+    });
+
+    assert.equal(mmPrev.totalPages, 21);
+    assert.equal(mmPrev.timetables.length, 20, "All 21 pages resolve cleanly into the exact 20 timetables (no AKPE/UNKNOWN splits)");
+    assert.equal(mmPrev.summary.totalBranchesAffected, 10, "Exactly 10 real branches (AKPE eliminated)");
+    assert.equal(mmPrev.summary.totalSectionsAffected, 20, "All 20 sections present");
+    assert.ok(!mmPrev.timetables.some((t) => t.branchCode === "AKPE" || t.branchCode === "UNKNOWN" || !t.branchCode));
+
+    // Only the 4 genuine source-PDF duplicate errors may remain; 0 parser-induced errors
+    const mmErrors = mmPrev.issues.filter((i) => i.severity === "error");
+    assert.equal(mmErrors.length, 4, `Expected only 4 genuine duplicate source-PDF errors, got: ${mmErrors.map((e) => e.message).join(" | ")}`);
+    assert.ok(mmErrors.every((e) => e.category === "duplicate"), "All remaining errors are genuine source duplicates");
+
+    // Cross-page continuations (p4-5, p7-8, p10-11, p11-12, p12-13, p17-18, p18-19)
+    const byScope = (b: string, s: string) => mmPrev.timetables.find((t) => t.branchCode === b && t.section === s)!;
+    const ceB21 = byScope("CE", "SEC-B");
+    assert.deepEqual(ceB21.pageNumbers, [4, 5]);
+    assert.equal(ceB21.slots.length, 43);
+    assert.equal(ceB21.subjects.length, 6);
+
+    const cseB21 = byScope("CSE", "SEC-B");
+    assert.deepEqual(cseB21.pageNumbers, [7, 8]);
+    assert.equal(cseB21.slots.length, 43);
+    assert.equal(cseB21.subjects.length, 6);
+    assert.ok(cseB21.slots.some((s) => s.day === "Friday") && cseB21.slots.some((s) => s.day === "Saturday"));
+
+    const cseC21 = byScope("CSE", "SEC-C");
+    assert.deepEqual(cseC21.pageNumbers, [8]);
+    assert.equal(cseC21.room, "TL-201", "CSE SEC-C must use TL-201 instead of bleeding TL-109");
+    assert.equal(cseC21.slots.length, 42);
+    assert.equal(mmPrev.issues.filter((i) => i.timetableId === cseC21.id && i.severity === "error").length, 0);
+
+    const eceA21 = byScope("ECE", "SEC-A");
+    assert.deepEqual(eceA21.pageNumbers, [10, 11]);
+    assert.equal(eceA21.subjects.length, 6);
+
+    const eceB21 = byScope("ECE", "SEC-B");
+    assert.deepEqual(eceB21.pageNumbers, [11, 12]);
+    assert.equal(eceB21.slots.length, 40);
+    assert.equal(eceB21.subjects.length, 6);
+
+    const eceC21 = byScope("ECE", "SEC-C");
+    assert.deepEqual(eceC21.pageNumbers, [12, 13]);
+    assert.equal(eceC21.room, "TL-204", "ECE SEC-C must use TL-204 instead of bleeding TL-207");
+    assert.equal(eceC21.academicYear, "1st Year");
+    assert.equal(eceC21.semester, "Semester II");
+    assert.equal(eceC21.slots.length, 39);
+    assert.equal(eceC21.subjects.length, 6);
+
+    const itA21 = byScope("IT", "SEC-A");
+    assert.deepEqual(itA21.pageNumbers, [17, 18]);
+    assert.equal(itA21.subjects.length, 6);
+
+    const itB21 = byScope("IT", "SEC-B");
+    assert.deepEqual(itB21.pageNumbers, [18, 19]);
+    assert.equal(itB21.slots.length, 43);
+    assert.equal(itB21.subjects.length, 6);
+    assert.equal(mmPrev.issues.filter((i) => i.timetableId === itB21.id && i.severity === "error").length, 0);
+
+    // BBA SEC-B Wed P3-P4 split + GPM faculty
+    const bbaB21 = byScope("BBA", "SEC-B");
+    assert.equal(bbaB21.slots.find((s) => s.day === "Wednesday" && s.period === 3)?.batch, "P1");
+    assert.equal(bbaB21.slots.find((s) => s.day === "Wednesday" && s.period === 4)?.batch, "P2");
+    assert.ok(bbaB21.slots.find((s) => s.day === "Wednesday" && s.period === 4)?.faculty?.includes("Gyan Prakash Mishra"));
+
+    // PHARM SEC-A P4-P7 4-period labs, Tutorials, non-blocking LIBARY, and preserved Sat duplicates
+    const pharm21 = byScope("PHARM", "SEC-A");
+    for (const batch of ["P1", "P2", "P3"]) {
+      for (const per of [4, 5, 6, 7]) {
+        assert.ok(
+          pharm21.slots.some((s) => s.day === "Monday" && s.period === per && s.batch === batch && s.category === "Lab"),
+          `PHARM Monday P${per} ${batch} lab must be extracted`
+        );
+      }
+    }
+    assert.ok(pharm21.slots.some((s) => s.day === "Friday" && s.period === 5 && s.subjectCode === "BP204T" && s.category === "Tutorial"));
+    assert.ok(pharm21.slots.some((s) => s.day === "Wednesday" && s.period === 6 && s.subjectCode === "LIBRARY"));
+    assert.ok(!pharm21.slots.some((s) => s.room === "Chemistry Lab" || s.room === "Physics Lab"), "Do not fabricate hardcoded lab rooms");
+
+    // CHE SEC-A T/2 batch mapping
+    const che21 = byScope("CHE", "SEC-A");
+    assert.equal(che21.slots.find((s) => s.day === "Thursday" && s.period === 5 && /T\/2/.test(s.rawCellText || ""))?.batch, "P2");
+    assert.equal(che21.slots.find((s) => s.day === "Friday" && s.period === 6 && /T\/2/.test(s.rawCellText || ""))?.batch, "P2");
+
+    // EE SEC-A & EE SEC-B swapped legend, ITRC-01 & TL-202 GY wraps, preserved Fri duplicates
+    const eeA21 = byScope("EE", "SEC-A");
+    const eeB21 = byScope("EE", "SEC-B");
+    assert.equal(eeA21.subjects.length, 6);
+    assert.equal(eeB21.subjects.length, 6);
+    assert.equal(eeA21.slots.find((s) => s.day === "Monday" && s.period === 5 && s.batch === "P1")?.room, "ITRC-01");
+    assert.equal(eeA21.slots.find((s) => s.day === "Tuesday" && s.period === 7)?.room, "TL-202");
+    assert.ok(eeA21.slots.find((s) => s.day === "Tuesday" && s.period === 7)?.faculty?.includes("GY"));
+
+    // ME SEC-A & ME SEC-B 4-period <---- BME-157 labs across P1-P4
+    const meA21 = byScope("ME", "SEC-A");
+    const meB21 = byScope("ME", "SEC-B");
+    for (const p of [1, 2, 3, 4]) {
+      assert.ok(meA21.slots.some((s) => s.day === "Monday" && s.period === p && s.batch === "P1" && s.subjectCode === "BME-157"));
+      assert.ok(meA21.slots.some((s) => s.day === "Tuesday" && s.period === p && s.batch === "P2" && s.subjectCode === "BME-157"));
+      assert.ok(meB21.slots.some((s) => s.day === "Thursday" && s.period === p && s.batch === "P1" && s.subjectCode === "BME-157"));
+    }
+
+    // ECE(IOT) genuine BCS-160I typo still surfaced as warning, genuine room conflicts preserved
+    assert.ok(mmPrev.issues.some((i) => i.severity === "warning" && i.message.includes("BCS-160I")));
+    assert.ok(mmPrev.issues.filter((i) => i.category === "conflict").length >= 150, "Genuine PDF room conflicts preserved");
+
+    // All 20 complete stitched scopes are valid REPLACE_SCOPE; if truncated to 4 or 5 days they downgrade to MERGE_PARTIAL
+    assert.ok(mmPrev.timetables.every((t) => !t.isPartialSchedule && t.importMode === "REPLACE_SCOPE"));
+    const truncatedValidation = validateUniversityPdfImport(
+      [
+        { ...cseB21, slots: cseB21.slots.filter((s) => s.day !== "Friday" && s.day !== "Saturday"), subjects: [] },
+        { ...itB21, slots: itB21.slots.filter((s) => s.day !== "Saturday"), subjects: [] },
+        ceB21,
+      ],
+      []
+    );
+    assert.equal(truncatedValidation.enrichedTimetables[0].importMode, "MERGE_PARTIAL");
+    assert.equal(truncatedValidation.enrichedTimetables[1].importMode, "MERGE_PARTIAL");
+    assert.equal(truncatedValidation.enrichedTimetables[2].importMode, "REPLACE_SCOPE");
+
+    console.log(
+      `  PASS: Real 21-page MMMUT PDF extracted ${mmPrev.summary.totalScheduleEntriesExtracted} classes across ${mmPrev.timetables.length} complete scopes (4 genuine source duplicates preserved, 0 parser errors)`
+    );
+  } else {
+    console.log("  SKIP: Real 21-page MMMUT PDF attachment not present on disk.");
+  }
+
   console.log("\nALL UNIVERSITY-WIDE PDF TIMETABLE IMPORT TESTS PASSED!");
 }
 
