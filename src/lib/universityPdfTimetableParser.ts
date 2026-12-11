@@ -87,6 +87,9 @@ const EXTENDED_BRANCH_ALIASES: Record<string, string> = {
   "b.pharm": "PHARM",
   "b pharm": "PHARM",
   pharmacy: "PHARM",
+  mca: "MCA",
+  "master of computer applications": "MCA",
+  mba: "MBA",
 };
 
 const ROMAN_TO_NUM: Record<string, number> = {
@@ -432,7 +435,7 @@ async function extractPageFeatures(
 // Scope Inference Helpers (Year, Session, Semester, Branch, Section, Room)
 // -----------------------------------------------------------------------------
 
-function normalizeRomanOrDigitSemester(raw?: string): string {
+export function normalizeRomanOrDigitSemester(raw?: string): string {
   if (!raw) return "";
   const cleaned = raw.trim().toUpperCase().replace(/^SEM(ESTER)?[\s:.\-]*/i, "").trim();
   if (ROMAN_TO_NUM[cleaned]) {
@@ -447,7 +450,7 @@ function normalizeRomanOrDigitSemester(raw?: string): string {
   return "";
 }
 
-function inferYearFromSemester(semester: string): string {
+export function inferYearFromSemester(semester: string): string {
   const upper = semester.toUpperCase();
   if (/\b(I|II|1|2)\b$/.test(upper)) return "1st Year";
   if (/\b(III|IV|3|4)\b$/.test(upper)) return "2nd Year";
@@ -456,7 +459,7 @@ function inferYearFromSemester(semester: string): string {
   return "";
 }
 
-function parseBranchFromHeaderText(headerText: string): {
+export function parseBranchFromHeaderText(headerText: string): {
   degree: string;
   branch: string;
   branchCode: string;
@@ -471,8 +474,9 @@ function parseBranchFromHeaderText(headerText: string): {
 
   // Check explicit "Branch: ..." line first
   const branchLineMatch = headerText.match(/Branch\s*:\s*:?\s*([^\n|]+)/i);
-  const candidate = branchLineMatch ? branchLineMatch[1].trim() : headerText;
+  const candidate = (branchLineMatch ? branchLineMatch[1] : headerText).replace(/\s+/g, " ").trim();
   const candidateLower = candidate.toLowerCase();
+  const normalizedHeader = headerText.replace(/\s+/g, " ");
 
   // Check ECE(IOT) specifically before generic ECE
   if (/ece\s*\(?\s*iot\s*\)?|internet\s+of\s+things/i.test(candidate)) {
@@ -507,7 +511,7 @@ function parseBranchFromHeaderText(headerText: string): {
 
   // Fallback across whole headerText
   for (const [alias, code] of Object.entries(EXTENDED_BRANCH_ALIASES)) {
-    if (alias.length > 3 && headerText.toLowerCase().includes(alias)) {
+    if (alias.length > 3 && normalizedHeader.toLowerCase().includes(alias)) {
       return {
         degree,
         branch: BRANCH_NAMES_MAP[code] || code,
@@ -718,7 +722,7 @@ function dedupeOrderedStrings(parts: string[]): string[] {
   return out;
 }
 
-function registerDerivedFacultyInitialsFromNames(
+export function registerDerivedFacultyInitialsFromNames(
   facultyRaw: string,
   legend: Record<string, string>
 ) {
@@ -763,11 +767,11 @@ function registerDerivedFacultyInitialsFromNames(
   }
 }
 
-function normalizeCodeKey(code: string): string {
+export function normalizeCodeKey(code: string): string {
   return code.trim().toUpperCase().replace(/[\s\-_]+/g, "");
 }
 
-function extractFacultyAbbreviationsFromText(facultyText: string, legend: Record<string, string>) {
+export function extractFacultyAbbreviationsFromText(facultyText: string, legend: Record<string, string>) {
   // Pattern 1: "Dr. Mohammad Hasan (MH) & Miss. Uzma Faiz (UF)"
   const parenRegex = /([A-Za-z.\s']+?)\s*\(([A-Za-z]{2,6})\)/g;
   let m: RegExpExecArray | null;
@@ -800,7 +804,7 @@ function isRoomCodeToken(token: string): boolean {
   return ROOM_PREFIX_REGEX.test(token.trim().replace(/^\/+/, ""));
 }
 
-function normalizeExtractedRoomToken(rawRoom: string): string {
+export function normalizeExtractedRoomToken(rawRoom: string): string {
   const cleaned = rawRoom.trim().replace(/^\/+/, "").replace(/\s+/g, " ");
   const trcMatch = cleaned.match(/^(?:I?TRC)-?0*(\d{1,3})([A-Z]?)$/i);
   if (trcMatch) {
@@ -819,7 +823,7 @@ function normalizeExtractedRoomToken(rawRoom: string): string {
 const CELL_ROOM_REGEX =
   /(?:^|[\s/])((?:TL|CL|LH|LT|CH|CR|BB|L)-?\d{3}[A-Z]?|(?:TL|CL|LH|LT|CH|CR|BB|L)-\d{2,4}[A-Z]?|(?:I?TRC)-?\d{1,4}[A-Z]?|LAB-?\d{1,4}|(?:p['’]?ceutic|micro|chemistry|physics|hap|[A-Za-z]+)\s*Lab(?:\s*(?:GF|FF|SF))?)(?=$|[\s/,]|[A-Za-z]{2,5}(?:$|[\s/,]))/i;
 
-function extractRoomFromCellText(text: string): { room: string; rawMatchText: string } {
+export function extractRoomFromCellText(text: string): { room: string; rawMatchText: string } {
   const m = text.match(CELL_ROOM_REGEX);
   if (!m) return { room: "", rawMatchText: "" };
   const rawTok = m[1].trim();
@@ -829,7 +833,7 @@ function extractRoomFromCellText(text: string): { room: string; rawMatchText: st
   };
 }
 
-function findSubjectCodeInText(text: string, subjectMap?: Map<string, TimetableSubject>): string {
+export function findSubjectCodeInText(text: string, subjectMap?: Map<string, TimetableSubject>): string {
   const regex = /(?:^|[\s\/\-–:]|[PT]\/?[1-4])([A-Z]{2,5}-?[A-Z]?\d{2,4}[A-Z]{0,2})\b/g;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(text)) !== null) {
@@ -1403,13 +1407,13 @@ function inferCategoryFromCodeOrText(code: string, text: string): AttendanceCate
   return "Theory";
 }
 
-function isNonAcademicSlotCode(code: string): boolean {
+export function isNonAcademicSlotCode(code: string): boolean {
   return /^(LIBRARY|LIBARY|SPORTS|YOGA|NSS|NCC|MENTORING|FREE|ACTIVITY|ECA(?:-[IVX1-4]+)?(?:\s+CSA)?)$/i.test(
     (code || "").trim()
   );
 }
 
-function parseStructuredCellEntry(
+export function parseStructuredCellEntry(
   rawText: string,
   defaultRoom: string,
   subjectMap: Map<string, TimetableSubject>,
@@ -2554,6 +2558,53 @@ export function validateUniversityPdfImport(
         severity: "error",
         category: "layout",
         message: `Page ${tt.pageNumber} could not be matched to a valid timetable grid or schedule table.`,
+        timetableId: tt.id,
+        pageNumber: tt.pageNumber,
+      });
+    } else if (tt.slots.length === 0) {
+      const sheetTag = tt.sourceSheetName ? `Sheet "${tt.sourceSheetName}"` : `Page ${tt.pageNumber}`;
+      issues.push({
+        id: nextIssueId(),
+        severity: "error",
+        category: "layout",
+        message: `${sheetTag} (${tt.branchCode || "Unknown"} ${tt.section || ""}): Timetable grid contains 0 class slots (empty or unpopulated schedule). Incomplete/empty schedules cannot be published or activated.`,
+        timetableId: tt.id,
+        pageNumber: tt.pageNumber,
+      });
+    }
+
+    if (tt.sourceSheetHidden) {
+      const sheetTag = tt.sourceSheetName ? `Sheet "${tt.sourceSheetName}"` : `Block ${tt.pageNumber}`;
+      issues.push({
+        id: nextIssueId(),
+        severity: tt.slots.length === 0 || tt.isOutdatedSession ? "error" : "warning",
+        category: "scope",
+        message: `${sheetTag} is marked HIDDEN in the workbook${tt.isOutdatedSession ? ` (stale Session ${tt.session || "Unknown"})` : ""}. Verify before considering it active.`,
+        timetableId: tt.id,
+        pageNumber: tt.pageNumber,
+      });
+    }
+
+    if (tt.isOutdatedSession) {
+      const sheetTag = tt.sourceSheetName ? `Sheet "${tt.sourceSheetName}"` : `Page ${tt.pageNumber}`;
+      issues.push({
+        id: nextIssueId(),
+        severity: "error",
+        category: "scope",
+        field: "session",
+        message: `${sheetTag} (${tt.branchCode || "?"} ${tt.section || ""}): Outdated academic session "${tt.session}" detected (${tt.semester || "Unknown Sem"}). Stale sheets cannot be activated as current schedules.`,
+        timetableId: tt.id,
+        pageNumber: tt.pageNumber,
+      });
+    }
+
+    if (tt.ambiguousScope) {
+      const sheetTag = tt.sourceSheetName ? `Sheet "${tt.sourceSheetName}"` : `Page ${tt.pageNumber}`;
+      issues.push({
+        id: nextIssueId(),
+        severity: "error",
+        category: "scope",
+        message: `${sheetTag} (${tt.branchCode || "?"} ${tt.section || "?"}): Ambiguous or incomplete scope metadata (${(tt.missingScopeFields || []).join(", ") || "verify header"}). Confirm exact scope before publishing.`,
         timetableId: tt.id,
         pageNumber: tt.pageNumber,
       });

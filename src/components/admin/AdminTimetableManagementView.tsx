@@ -29,6 +29,7 @@ import {
   TimetableSlot,
   PublishedTimetableVersion,
   PdfImportBatchRecord,
+  UniversityPdfImportPreview,
 } from "@/types";
 import UniversityPdfImportPanel from "@/components/admin/UniversityPdfImportPanel";
 import {
@@ -90,6 +91,8 @@ export default function AdminTimetableManagementView({
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [isParsingUpload, setIsParsingUpload] = useState(false);
   const [parsedPreview, setParsedPreview] = useState<UniversityTimetable | null>(null);
+  const [parsedIsValid, setParsedIsValid] = useState<boolean>(true);
+  const [multiSheetPreview, setMultiSheetPreview] = useState<UniversityPdfImportPreview | null>(null);
   const [uploadIssues, setUploadIssues] = useState<
     { type: string; message: string; slot?: any }[]
   >([]);
@@ -296,6 +299,8 @@ export default function AdminTimetableManagementView({
     setIsParsingUpload(true);
     setUploadError(null);
     setUploadIssues([]);
+    setParsedPreview(null);
+    setMultiSheetPreview(null);
 
     try {
       const token = getSessionToken();
@@ -318,8 +323,13 @@ export default function AdminTimetableManagementView({
         throw new Error(data.error || "Failed to parse timetable spreadsheet.");
       }
 
-      setParsedPreview(data.timetable);
-      setUploadIssues(data.issues || []);
+      if (data.mode === "university-multi-sheet" && data.preview) {
+        setMultiSheetPreview(data.preview);
+      } else {
+        setParsedPreview(data.timetable);
+        setParsedIsValid(Boolean(data.isValid));
+        setUploadIssues(data.issues || []);
+      }
     } catch (err: any) {
       setUploadError(err.message || "Failed to process timetable upload.");
     } finally {
@@ -969,14 +979,22 @@ export default function AdminTimetableManagementView({
               </h3>
               <p className="text-xs text-zinc-500 mt-0.5">
                 {uploadMode === "excel" ? (
-                  <>
-                    Target Scope: <strong>{selectedYear}</strong> &bull;{" "}
-                    <strong>{selectedSemester}</strong> &bull;{" "}
-                    <strong>
-                      {selectedBranch} {selectedSection}
-                    </strong>
-                    .
-                  </>
+                  multiSheetPreview ? (
+                    <>
+                      Multi-Sheet Workbook Detected: <strong>{multiSheetPreview.fileName}</strong> &bull;{" "}
+                      <strong>{multiSheetPreview.summary.totalTimetableGridsDetected}</strong> scope(s) across{" "}
+                      <strong>{multiSheetPreview.summary.totalBranchesAffected}</strong> branch(es) (auto-detected).
+                    </>
+                  ) : (
+                    <>
+                      Single-Sheet Fallback Scope: <strong>{selectedYear}</strong> &bull;{" "}
+                      <strong>{selectedSemester}</strong> &bull;{" "}
+                      <strong>
+                        {selectedBranch} {selectedSection}
+                      </strong>{" "}
+                      (Multi-sheet university workbooks auto-detect each sheet&apos;s Session, Semester, Branch &amp; Section).
+                    </>
+                  )
                 ) : (
                   "Auto-detects Years, Semesters, Branches, Sections, Batches & Faculty across multi-page university PDFs."
                 )}
@@ -1018,6 +1036,19 @@ export default function AdminTimetableManagementView({
                 onTimetableUpdated?.();
               }}
             />
+          ) : multiSheetPreview ? (
+            <UniversityPdfImportPanel
+              externalPreview={multiSheetPreview}
+              onResetExternal={() => {
+                setMultiSheetPreview(null);
+                setUploadFile(null);
+                setUploadError(null);
+              }}
+              onPublishSuccess={() => {
+                fetchVersions();
+                onTimetableUpdated?.();
+              }}
+            />
           ) : (
             <div className="space-y-6">
 
@@ -1041,6 +1072,9 @@ export default function AdminTimetableManagementView({
                 if (e.target.files && e.target.files[0]) {
                   setUploadFile(e.target.files[0]);
                   setParsedPreview(null);
+                  setMultiSheetPreview(null);
+                  setUploadIssues([]);
+                  setParsedIsValid(true);
                   setUploadError(null);
                 }
               }}
@@ -1101,17 +1135,22 @@ export default function AdminTimetableManagementView({
 
                 <button
                   onClick={handleConfirmPublishUpload}
-                  disabled={isPublishingUpload}
-                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-600/25 flex items-center gap-2"
+                  disabled={
+                    isPublishingUpload ||
+                    !parsedIsValid ||
+                    uploadIssues.length > 0 ||
+                    parsedPreview.slots.length === 0
+                  }
+                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed shadow-md shadow-emerald-600/25 flex items-center gap-2"
                 >
                   {isPublishingUpload ? "Activating..." : "Confirm & Activate Schedule"}
                 </button>
               </div>
 
-              {uploadIssues.length > 0 && (
-                <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-xs space-y-1">
-                  <div className="font-bold text-amber-800 dark:text-amber-300">
-                    {uploadIssues.length} Formatting / Conflict Note(s):
+              {(!parsedIsValid || uploadIssues.length > 0) && (
+                <div className="p-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-2xl text-xs space-y-1">
+                  <div className="font-bold text-rose-800 dark:text-rose-300">
+                    Activation Blocked — {uploadIssues.length} Blocking Formatting / Conflict Issue(s):
                   </div>
                   <ul className="list-disc pl-4 space-y-0.5 text-zinc-600 dark:text-zinc-400">
                     {uploadIssues.map((issue, idx) => (

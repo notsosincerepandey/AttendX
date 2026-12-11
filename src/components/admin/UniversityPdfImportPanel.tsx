@@ -54,6 +54,8 @@ interface LiveProgressState {
 
 interface UniversityPdfImportPanelProps {
   onPublishSuccess?: (batch: PdfImportBatchRecord) => void;
+  externalPreview?: UniversityPdfImportPreview | null;
+  onResetExternal?: () => void;
 }
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -71,6 +73,8 @@ const SEMESTER_OPTIONS = [
 
 export default function UniversityPdfImportPanel({
   onPublishSuccess,
+  externalPreview,
+  onResetExternal,
 }: UniversityPdfImportPanelProps) {
   const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [defaultSession, setDefaultSession] = useState("2026-27");
@@ -150,6 +154,40 @@ export default function UniversityPdfImportPanel({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!externalPreview) return;
+    setPreview(externalPreview);
+    const errorIds = new Set(
+      externalPreview.issues.filter((i) => i.severity === "error" && i.timetableId).map((i) => i.timetableId!)
+    );
+    const initialSelected = new Set(
+      externalPreview.timetables
+        .filter(
+          (tt) =>
+            tt.layoutType !== "scanned" &&
+            tt.layoutType !== "unrecognized" &&
+            tt.slots.length > 0 &&
+            !tt.isOutdatedSession &&
+            !tt.ambiguousScope &&
+            !tt.sourceSheetHidden &&
+            !errorIds.has(tt.id)
+        )
+        .map((tt) => tt.id)
+    );
+    setSelectedIds(initialSelected);
+    const firstValid =
+      externalPreview.timetables.find((t) => initialSelected.has(t.id)) ||
+      externalPreview.timetables[0];
+    if (firstValid) {
+      setActiveTimetableId(firstValid.id);
+      setPreviewPageNumber(firstValid.pageNumber);
+    }
+    setConfirmPublish(false);
+    setPublishedBatch(null);
+    setErrorMsg(null);
+    setStage("review");
+  }, [externalPreview]);
 
   const cleanupPendingStorageUpload = async (
     pending: { storagePath: string; uploadTicket: string } | null,
@@ -464,9 +502,19 @@ export default function UniversityPdfImportPanel({
       }
 
       setPreview(extractedPreview);
+      const errIds = new Set(
+        extractedPreview.issues.filter((i) => i.severity === "error" && i.timetableId).map((i) => i.timetableId!)
+      );
       const initialSelected = new Set(
         extractedPreview.timetables
-          .filter((tt) => tt.layoutType !== "scanned" && tt.slots.length > 0)
+          .filter(
+            (tt) =>
+              tt.layoutType !== "scanned" &&
+              tt.slots.length > 0 &&
+              !tt.isOutdatedSession &&
+              !tt.ambiguousScope &&
+              !errIds.has(tt.id)
+          )
           .map((tt) => tt.id)
       );
       setSelectedIds(initialSelected);
@@ -778,6 +826,7 @@ export default function UniversityPdfImportPanel({
           timetables: preview.timetables,
           selectedTimetableIds: Array.from(selectedIds),
           confirmed: true,
+          versionLabelPrefix: preview.sourceType === "xlsx" ? "xlsx" : "pdf",
         }),
       });
       const data = await res.json();
@@ -1023,10 +1072,11 @@ export default function UniversityPdfImportPanel({
                   setCanRetryUpload(false);
                   setUploadProgress(null);
                   setErrorMsg(null);
+                  onResetExternal?.();
                 }}
                 className="px-3 py-1.5 rounded-xl bg-zinc-200/70 dark:bg-zinc-800 text-xs font-bold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-300/70 cursor-pointer"
               >
-                Upload Another PDF
+                {preview.sourceType === "xlsx" ? "Upload Another Workbook" : "Upload Another PDF"}
               </button>
             </div>
           </div>
@@ -1647,20 +1697,80 @@ export default function UniversityPdfImportPanel({
                 )}
               </div>
 
-              {/* Side-by-Side Original PDF Page Canvas */}
+              {/* Side-by-Side Original PDF Page Canvas OR Workbook Sheet Diagnostics */}
               <div className="xl:col-span-4">
-                <PdfPagePreviewCanvas
-                  file={pdfFile}
-                  pageNumber={previewPageNumber}
-                  totalPages={preview.totalPages}
-                  highlightBox={highlightBox}
-                  highlightLabel={highlightLabel}
-                  pageStatus={preview.pageStatuses.find((p) => p.pageNumber === previewPageNumber)}
-                  onPageChange={(nextPage) => {
-                    setPreviewPageNumber(nextPage);
-                    setHighlightBox(null);
-                  }}
-                />
+                {preview.sourceType === "xlsx" && !pdfFile ? (
+                  <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 space-y-3">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-zinc-800 dark:text-zinc-200">
+                      Workbook Sheet Diagnostics ({preview.sheetDiagnostics?.length || 0} Sheets)
+                    </div>
+                    {preview.coverageWarnings && preview.coverageWarnings.length > 0 && (
+                      <div className="space-y-1.5">
+                        {preview.coverageWarnings.map((w, idx) => (
+                          <div
+                            key={idx}
+                            className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 font-medium"
+                          >
+                            {w}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="max-h-[460px] overflow-y-auto space-y-2 pr-1">
+                      {(preview.sheetDiagnostics || []).map((sd) => (
+                        <div
+                          key={sd.sheetName}
+                          className="p-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/60 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-zinc-900 dark:text-white truncate">
+                              {sd.sheetName}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {sd.hidden && (
+                                <span className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 text-[9px] font-bold uppercase text-zinc-700 dark:text-zinc-300">
+                                  Hidden
+                                </span>
+                              )}
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                  sd.status === "parsed"
+                                    ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                    : sd.status === "ambiguous"
+                                    ? "bg-amber-100 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300"
+                                    : "bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300"
+                                }`}
+                              >
+                                {sd.status.replace("_", " ")}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                            {sd.blocksDetected} block(s) • {sd.slotsExtracted} slots •{" "}
+                            {sd.sessions.join(", ") || "No session"}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            Branches: {sd.branches.join(", ") || "?"} | Sections:{" "}
+                            {sd.sections.join(", ") || "(Missing)"}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <PdfPagePreviewCanvas
+                    file={pdfFile}
+                    pageNumber={previewPageNumber}
+                    totalPages={preview.totalPages}
+                    highlightBox={highlightBox}
+                    highlightLabel={highlightLabel}
+                    pageStatus={preview.pageStatuses.find((p) => p.pageNumber === previewPageNumber)}
+                    onPageChange={(nextPage) => {
+                      setPreviewPageNumber(nextPage);
+                      setHighlightBox(null);
+                    }}
+                  />
+                )}
               </div>
             </div>
           )}
@@ -1837,7 +1947,9 @@ export default function UniversityPdfImportPanel({
             <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
             <div>
               <h4 className="text-sm font-extrabold text-zinc-900 dark:text-white">
-                University-Wide PDF Timetables Published Safely!
+                {preview?.sourceType === "xlsx"
+                  ? "University-Wide Workbook Timetables Published Safely!"
+                  : "University-Wide PDF Timetables Published Safely!"}
               </h4>
               <p className="text-xs text-zinc-600 dark:text-zinc-300 mt-1">
                 Batch ID <code className="font-mono font-bold">{publishedBatch.batchId}</code> imported{" "}
@@ -1858,10 +1970,11 @@ export default function UniversityPdfImportPanel({
               setCanRetryUpload(false);
               setUploadProgress(null);
               setErrorMsg(null);
+              onResetExternal?.();
             }}
             className="px-4 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs font-bold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 cursor-pointer"
           >
-            Start New PDF Import
+            Start New Import
           </button>
         </div>
       )}

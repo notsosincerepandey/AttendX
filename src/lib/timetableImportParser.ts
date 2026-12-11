@@ -2,6 +2,11 @@ import * as XLSX from "xlsx";
 import { TimetableSlot, UniversityTimetable, TimetableSubject, AttendanceCategory } from "@/types";
 import { normalizeSection, BRANCH_NAMES_MAP } from "@/data/extractedTimetables";
 
+export {
+  isUniversityMasterExcelWorkbook,
+  parseUniversityExcelWorkbook,
+} from "@/lib/excelWorkbookParser";
+
 export interface ParsedTimetableResult {
   timetable: UniversityTimetable;
   isValid: boolean;
@@ -131,8 +136,13 @@ export async function parseExcelTimetable(
   let headerRowIndex = -1;
 
   for (let r = 0; r < Math.min(5, rawRows.length); r++) {
-    const rowStr = rawRows[r].map((c) => String(c).toLowerCase()).join(" ");
-    if (rowStr.includes("day") && (rowStr.includes("period") || rowStr.includes("subject"))) {
+    const rowCells = (rawRows[r] || []).map((c) => String(c || "").trim().toLowerCase()).filter(Boolean);
+    const rowStr = rowCells.join(" ");
+    const looksLikeGridHeader =
+      /day\s*\/?\s*period/i.test(rowCells[0] || "") ||
+      /\b(?:i|ii|iii|iv|v)\s*\(\s*\d{1,2}[:.]\d{2}/i.test(rowStr);
+    const hasExplicitCodeColumn = rowCells.some((c) => c === "code" || c.includes("subject code"));
+    if (!looksLikeGridHeader && rowStr.includes("day") && (hasExplicitCodeColumn || rowStr.includes("subject") || rowStr.includes("period"))) {
       isListFormat = true;
       headerRowIndex = r;
       break;
@@ -154,21 +164,21 @@ export async function parseExcelTimetable(
       const row = rawRows[r];
       if (!row || row.every((c) => !c)) continue;
 
-      const rawDay = dayIdx >= 0 ? String(row[dayIdx]).trim() : "Monday";
-      const matchedDay = DAYS.find((d) => d.toLowerCase() === rawDay.toLowerCase()) || "Monday";
-      const period = periodIdx >= 0 ? parseInt(String(row[periodIdx]).replace(/[^0-9]/g, "")) || 1 : 1;
-      const subjectCode = codeIdx >= 0 ? String(row[codeIdx]).trim() : "SUB-101";
+      const rawDay = dayIdx >= 0 ? String(row[dayIdx]).trim() : "";
+      const matchedDay = DAYS.find((d) => d.toLowerCase() === rawDay.toLowerCase()) || rawDay;
+      const period = periodIdx >= 0 ? parseInt(String(row[periodIdx]).replace(/[^0-9]/g, ""), 10) || 1 : 1;
+      const subjectCode = codeIdx >= 0 ? String(row[codeIdx]).trim() : "";
       const subjectName = nameIdx >= 0 ? String(row[nameIdx]).trim() : subjectCode;
       const rawCat = catIdx >= 0 ? String(row[catIdx]).trim() : "Theory";
       const category: AttendanceCategory =
         rawCat.toLowerCase().includes("lab") ? "Lab" : rawCat.toLowerCase().includes("tut") ? "Tutorial" : "Theory";
       const batch = batchIdx >= 0 && row[batchIdx] ? String(row[batchIdx]).trim().toUpperCase() : "ALL";
-      const room = roomIdx >= 0 && row[roomIdx] ? String(row[roomIdx]).trim() : meta.room || "Room-TBD";
+      const room = roomIdx >= 0 && row[roomIdx] ? String(row[roomIdx]).trim() : meta.room || "";
       const faculty = facIdx >= 0 && row[facIdx] ? String(row[facIdx]).trim() : undefined;
 
-      if (subjectCode) {
+      if (subjectCode || subjectName) {
         slots.push({
-          day: matchedDay,
+          day: matchedDay || "Monday",
           period: Math.min(8, Math.max(1, period)),
           subjectCode,
           subjectName,
@@ -178,7 +188,7 @@ export async function parseExcelTimetable(
           faculty,
         });
 
-        if (!subjectsMap.has(subjectCode)) {
+        if (subjectCode && !subjectsMap.has(subjectCode)) {
           subjectsMap.set(subjectCode, {
             code: subjectCode,
             name: subjectName,

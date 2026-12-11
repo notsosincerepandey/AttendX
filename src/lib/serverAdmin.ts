@@ -32,7 +32,7 @@ import {
   getBranchFullName,
   findTimetableForStudent,
 } from "@/data/extractedTimetables";
-import { validateUniversityPdfImport } from "@/lib/universityPdfTimetableParser";
+import { inferYearFromSemester, validateUniversityPdfImport } from "@/lib/universityPdfTimetableParser";
 import { seedUserForTesting } from "@/lib/serverAuth";
 
 // In-memory test store for offline development and fast test runner execution
@@ -891,12 +891,24 @@ export async function serverPublishTimetable(
     };
   }
 
-  const branchCode = data.branchCode || data.timetable.branchCode;
-  const section = data.section || data.timetable.section;
-  const academicYear = data.academicYear || data.timetable.academicYear || "1st Year";
-  const academicSession = data.academicSession || data.timetable.session || "2026-27";
-  const semester = data.semester || data.timetable.semester || "Semester I";
+  const branchCode = (data.branchCode || data.timetable.branchCode || "").trim().toUpperCase();
+  const section = normalizeSection(data.section || data.timetable.section || "");
+  const semester = (data.semester || data.timetable.semester || "").trim();
+  const academicYear = (
+    data.academicYear ||
+    data.timetable.academicYear ||
+    (semester ? inferYearFromSemester(semester) : "")
+  ).trim();
+  const academicSession = (data.academicSession || data.timetable.session || "2026-27").trim();
   const versionLabel = data.versionLabel || `v${Date.now().toString().slice(-4)}`;
+
+  if (!branchCode || branchCode === "UNKNOWN" || !section || !academicYear || !semester) {
+    return {
+      success: false,
+      error:
+        "Publish blocked: Missing or ambiguous scope metadata (Academic Year, Semester, Branch, or Section is required).",
+    };
+  }
 
   let effectiveBatch = "ALL";
   if (data.scope === "P1_ONLY") effectiveBatch = "P1";
@@ -911,8 +923,34 @@ export async function serverPublishTimetable(
     publishedSlots = publishedSlots.filter((s) => s.batch === "ALL" || s.batch === "P2");
   }
 
+  if (publishedSlots.length === 0) {
+    return {
+      success: false,
+      error: "Publish blocked: Timetable contains zero valid slots for the selected scope and cannot be activated.",
+    };
+  }
+
+  const consistency = inspectTimetableConsistency({
+    ...data.timetable,
+    branchCode,
+    section,
+    academicYear,
+    semester,
+    slots: publishedSlots,
+  });
+  if (!consistency.isValid) {
+    const firstIssue = consistency.issues[0];
+    return {
+      success: false,
+      error: `Publish blocked: ${consistency.issues.length} validation error(s) remain${
+        firstIssue ? ` (e.g. ${firstIssue.message})` : ""
+      }. Resolve all conflicts and missing fields before activating.`,
+    };
+  }
+
+  const versionId = crypto.randomUUID();
   const versionRecord: PublishedTimetableVersion = {
-    id: `ver-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: versionId,
     branchCode,
     section,
     batch: effectiveBatch,
@@ -925,6 +963,9 @@ export async function serverPublishTimetable(
     publishedAt: new Date().toISOString(),
     timetableData: {
       ...data.timetable,
+      id: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.timetable.id || "")
+        ? data.timetable.id
+        : versionId,
       branchCode,
       section,
       academicYear,
@@ -940,6 +981,12 @@ export async function serverPublishTimetable(
 
   if (supabase) {
     try {
+      const authRes = await resolveAuthoritativePublisherId(supabase, adminUser);
+      if (!authRes.ok) {
+        return { success: false, error: authRes.error };
+      }
+      versionRecord.publishedBy = authRes.userId;
+
       // Deactivate/archive previously active versions for this exact academic context
       await supabase
         .from("published_timetable_versions")
@@ -962,7 +1009,7 @@ export async function serverPublishTimetable(
           academic_year: academicYear,
           semester,
           version_label: versionLabel,
-          published_by: adminUser.id,
+          published_by: versionRecord.publishedBy,
           published_by_email: adminUser.email,
           published_at: versionRecord.publishedAt,
           timetable_data: versionRecord.timetableData,
@@ -1900,8 +1947,48 @@ export async function serverActivateTimetable(
     return { success: false, error: "Access Denied." };
   }
 
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const supabase = await getSupabaseAdminClient();
-  if (!supabase) return { success: true };
+  if (!supabase) {
+    const localTarget = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === versionId);
+    if (!localTarget) {
+      return { success: false, error: "Timetable version not found." };
+    }
+    if (
+      !localTarget.branchCode?.trim() ||
+      !localTarget.section?.trim() ||
+      !localTarget.academicYear?.trim() ||
+      !localTarget.semester?.trim()
+    ) {
+      return {
+        success: false,
+        error: "Activation blocked: Target timetable version has missing or ambiguous scope metadata.",
+      };
+    }
+    const localSlots = localTarget.timetableData?.slots || [];
+    if (localSlots.length === 0) {
+      return {
+        success: false,
+        error: "Activation blocked: Cannot activate an empty/incomplete timetable version.",
+      };
+    }
+    const localConsistency = inspectTimetableConsistency(localTarget.timetableData);
+    if (!localConsistency.isValid) {
+      return {
+        success: false,
+        error: `Activation blocked: ${localConsistency.issues.length} validation error(s) remain (${localConsistency.issues[0]?.message || ""}).`,
+      };
+    }
+    serverAdminStore.setPublishedTimetable({ ...localTarget, isActive: true, status: "active" });
+    return { success: true };
+  }
+
+  if (!uuidRegex.test((versionId || "").trim())) {
+    return {
+      success: false,
+      error: `Invalid timetable version ID "${versionId}": expected a valid UUID.`,
+    };
+  }
 
   try {
     const { data: target, error: fetchErr } = await supabase
@@ -1912,6 +1999,34 @@ export async function serverActivateTimetable(
 
     if (fetchErr || !target) {
       return { success: false, error: "Timetable version not found." };
+    }
+
+    if (
+      !target.branch_code?.trim() ||
+      !target.section?.trim() ||
+      !target.academic_year?.trim() ||
+      !target.semester?.trim()
+    ) {
+      return {
+        success: false,
+        error: "Activation blocked: Target timetable version has missing or ambiguous scope metadata.",
+      };
+    }
+
+    const slots = target.timetable_data?.slots || [];
+    if (slots.length === 0) {
+      return {
+        success: false,
+        error: "Activation blocked: Cannot activate an empty/incomplete timetable version.",
+      };
+    }
+
+    const consistency = inspectTimetableConsistency(target.timetable_data);
+    if (!consistency.isValid) {
+      return {
+        success: false,
+        error: `Activation blocked: ${consistency.issues.length} validation error(s) remain (${consistency.issues[0]?.message || ""}).`,
+      };
     }
 
     // Archive other active versions for the same academic scope

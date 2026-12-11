@@ -381,6 +381,25 @@ export interface ExtractedPdfTimetable {
   } | null;
   layoutType: "standard_grid" | "transposed_grid" | "tabular" | "scanned" | "unrecognized";
   rawHeaderText?: string;
+  sourceType?: "pdf" | "xlsx";
+  sourceSheetName?: string;
+  sourceSheetHidden?: boolean;
+  sourceBlockIndex?: number;
+  isOutdatedSession?: boolean;
+  ambiguousScope?: boolean;
+}
+
+export interface ExcelSheetDiagnostic {
+  sheetName: string;
+  hidden: boolean;
+  blocksDetected: number;
+  slotsExtracted: number;
+  sessions: string[];
+  semesters: string[];
+  branches: string[];
+  sections: string[];
+  status: "parsed" | "stale_empty" | "stale" | "ambiguous" | "empty";
+  notes: string[];
 }
 
 export interface PdfPageExtractionStatus {
@@ -441,6 +460,9 @@ export interface UniversityPdfImportPreview {
   timetables: ExtractedPdfTimetable[];
   issues: PdfValidationIssue[];
   summary: UniversityPdfImportSummary;
+  sourceType?: "pdf" | "xlsx";
+  sheetDiagnostics?: ExcelSheetDiagnostic[];
+  coverageWarnings?: string[];
 }
 
 export interface PdfImportBatchRecord {

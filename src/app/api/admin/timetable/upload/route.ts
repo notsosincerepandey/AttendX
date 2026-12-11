@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/serverAuthGuard";
-import { parseExcelTimetable } from "@/lib/timetableImportParser";
+import {
+  isUniversityMasterExcelWorkbook,
+  parseExcelTimetable,
+  parseUniversityExcelWorkbook,
+} from "@/lib/timetableImportParser";
+import { serverGetTimetables } from "@/lib/serverAdmin";
 
 /**
  * POST /api/admin/timetable/upload
@@ -42,6 +47,24 @@ export async function POST(req: NextRequest) {
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
+    if (isUniversityMasterExcelWorkbook(buffer)) {
+      const existingRes = await serverGetTimetables(user, { status: "active" });
+      const existingVersions = existingRes.success ? existingRes.timetables : [];
+
+      const preview = await parseUniversityExcelWorkbook(buffer, {
+        fileName: file.name || "university-timetable.xlsx",
+        fileSizeBytes: file.size || buffer.length,
+        defaultSession: session,
+        existingVersions,
+      });
+
+      return NextResponse.json({
+        success: true,
+        mode: "university-multi-sheet",
+        preview,
+      });
+    }
+
     const result = await parseExcelTimetable(buffer, {
       academicYear,
       semester,
@@ -54,6 +77,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      mode: "single",
       timetable: result.timetable,
       isValid: result.isValid,
       issues: result.issues,
