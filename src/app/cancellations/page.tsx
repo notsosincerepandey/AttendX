@@ -11,6 +11,7 @@ import {
   getActiveTimetable,
   getCancellationReports,
   getTodayDateStr,
+  syncActiveTimetableFromServer,
 } from "@/lib/storage";
 import { getSessionToken } from "@/lib/auth";
 import {
@@ -75,6 +76,16 @@ export default function CancellationsPage() {
     setTimetable(tt);
     setReportDate(getTodayDateStr());
     fetchReports();
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) setTimetable(synced.timetable);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Auto-dismiss modal on Escape key

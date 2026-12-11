@@ -2,8 +2,13 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import { StudentProfile, TimetableSlot } from "@/types";
-import { getStoredProfile, getActiveTimetable, getTodayDateStr } from "@/lib/storage";
+import { StudentProfile, TimetableSlot, UniversityTimetable } from "@/types";
+import {
+  getStoredProfile,
+  getActiveTimetable,
+  getTodayDateStr,
+  syncActiveTimetableFromServer,
+} from "@/lib/storage";
 import {
   isPushNotificationSupported,
   getNotificationPermission,
@@ -38,6 +43,7 @@ import RadialNavWheel from "@/components/RadialNavWheel";
 
 export default function NotificationSettingsPage() {
   const [profile, setProfile] = useState<StudentProfile | null>(null);
+  const [timetable, setTimetable] = useState<UniversityTimetable | null>(null);
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">("default");
   const [isSubscribed, setIsSubscribed] = useState(false);
   const [subEndpoint, setSubEndpoint] = useState<string | null>(null);
@@ -62,6 +68,16 @@ export default function NotificationSettingsPage() {
   useEffect(() => {
     const prof = getStoredProfile();
     setProfile(prof);
+    setTimetable(prof ? getActiveTimetable(prof) : null);
+
+    let cancelled = false;
+    if (prof) {
+      syncActiveTimetableFromServer(prof).then((synced) => {
+        if (cancelled) return;
+        if (synced.profile) setProfile(synced.profile);
+        if (synced.timetable) setTimetable(synced.timetable);
+      });
+    }
 
     const supported = isPushNotificationSupported();
     setIsSupported(supported);
@@ -80,6 +96,9 @@ export default function NotificationSettingsPage() {
     };
 
     checkSubscription();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Countdown timer for active 5-minute window
@@ -110,7 +129,6 @@ export default function NotificationSettingsPage() {
     );
   }
 
-  const timetable = getActiveTimetable(profile);
   if (!timetable) {
     return (
       <div className="max-w-2xl mx-auto my-12 p-8 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-2xl text-center space-y-4">

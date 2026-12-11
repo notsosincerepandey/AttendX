@@ -13,6 +13,7 @@ import {
   getActiveTimetable,
   updatePeriodAttendance,
   getAuditLogs,
+  syncActiveTimetableFromServer,
 } from "@/lib/storage";
 import {
   History,
@@ -65,6 +66,16 @@ export default function AttendanceHistoryPage() {
     setRecords(att);
     setTimetable(tt);
     setAuditLogs(logs);
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) setTimetable(synced.timetable);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Auto-dismiss modal on Escape key

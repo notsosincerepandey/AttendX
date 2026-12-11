@@ -15,8 +15,10 @@ import {
   saveCustomTimetable,
   saveOfficialClassTimetable,
   resetCustomTimetable,
+  syncActiveTimetableFromServer,
   getTodayDateStr,
 } from "@/lib/storage";
+import { getSessionToken } from "@/lib/auth";
 import {
   getAllOverridesForStudent,
   getEffectiveSlotsForDate,
@@ -127,6 +129,18 @@ export default function TimetableManagementPage() {
     if (prof.role === "class_admin") {
       setSlotScope("CLASS");
     }
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) {
+        setTimetable(JSON.parse(JSON.stringify(synced.timetable)));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   // Sync day name whenever slotDate changes
@@ -282,9 +296,13 @@ export default function TimetableManagementPage() {
 
     // Server-side sync
     try {
+      const token = getSessionToken();
       await fetch("/api/timetable/overrides", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify(override),
       });
     } catch (err) {
@@ -336,8 +354,10 @@ export default function TimetableManagementPage() {
       deleteClassOverride(profile.branchCode, profile.section, deleteTargetSlot.overrideId);
 
       try {
+        const token = getSessionToken();
         await fetch(`/api/timetable/overrides?id=${deleteTargetSlot.overrideId}`, {
           method: "DELETE",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
       } catch (err) {
         console.warn("Server sync error for extra class removal", err);
@@ -417,9 +437,13 @@ export default function TimetableManagementPage() {
 
       // Persist to server API
       try {
+        const token = getSessionToken();
         await fetch("/api/timetable/overrides", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
           body: JSON.stringify(override),
         });
       } catch (err) {
@@ -494,9 +518,13 @@ export default function TimetableManagementPage() {
     }
   };
 
-  const handleResetToOfficial = () => {
+  const handleResetToOfficial = async () => {
     const official = resetCustomTimetable(profile);
-    setTimetable(official);
+    setTimetable(official ? JSON.parse(JSON.stringify(official)) : null);
+    const synced = await syncActiveTimetableFromServer(profile);
+    if (synced.timetable) {
+      setTimetable(JSON.parse(JSON.stringify(synced.timetable)));
+    }
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
   };

@@ -18,7 +18,13 @@ import {
   normalizeSection,
   findTimetableForStudent,
 } from "@/data/extractedTimetables";
-import { getCurrentUser, setCurrentUser, getRegisteredUsers, saveRegisteredUsers } from "@/lib/auth";
+import {
+  getCurrentUser,
+  setCurrentUser,
+  getRegisteredUsers,
+  saveRegisteredUsers,
+  getSessionToken,
+} from "@/lib/auth";
 import { canUserVoteInPoll, canUserClosePoll, canUserCreatePoll } from "@/lib/serverPolls";
 
 export function getTodayDateStr(): string {
@@ -42,16 +48,40 @@ export function getStoredProfile(): StudentProfile | null {
         prof.branch = canonicalBranchName;
         changed = true;
       }
-      const canonicalTimetable = findTimetableForStudent({
-        branchCode: prof.branchCode,
-        section: prof.section,
-        timetableId: prof.activeTimetableId,
-        academicYear: prof.academicYear,
-        semester: prof.semester,
-      });
-      if (canonicalTimetable && prof.activeTimetableId !== canonicalTimetable.id) {
-        prof.activeTimetableId = canonicalTimetable.id;
-        changed = true;
+      const serverCached = getPublishedMasterCache(prof);
+      if (serverCached?.versionId) {
+        if (prof.activeTimetableId !== serverCached.versionId) {
+          prof.activeTimetableId = serverCached.versionId;
+          changed = true;
+        }
+        if (serverCached.semester && prof.semester !== serverCached.semester) {
+          prof.semester = serverCached.semester;
+          changed = true;
+        }
+      } else {
+        const isUuidId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          prof.activeTimetableId || ""
+        );
+        if (!isUuidId) {
+          const canonicalTimetable = findTimetableForStudent({
+            branchCode: prof.branchCode,
+            section: prof.section,
+            timetableId: prof.activeTimetableId,
+            academicYear: prof.academicYear,
+            semester: prof.semester,
+          });
+          if (canonicalTimetable && !prof.activeTimetableId) {
+            prof.activeTimetableId = canonicalTimetable.id;
+            changed = true;
+          } else if (
+            canonicalTimetable &&
+            prof.activeTimetableId &&
+            prof.activeTimetableId !== canonicalTimetable.id
+          ) {
+            prof.activeTimetableId = canonicalTimetable.id;
+            changed = true;
+          }
+        }
       }
       if (changed) {
         setCurrentUser(prof);
@@ -443,33 +473,141 @@ export function markLabSession(
 
 
 
-// 3. Timetable Customization (ISOLATED PER USER)
+// 3. Timetable Customization (ISOLATED PER USER) & Published Master Cache
 function getTimetableStorageKey(userId: string): string {
   return `attendx_custom_timetables_user_${userId}`;
+}
+
+interface PublishedMasterCacheEntry {
+  versionId: string;
+  versionLabel?: string;
+  publishedAt?: string;
+  academicYear?: string;
+  semester?: string;
+  branchCode: string;
+  section: string;
+  source: "published_database" | "static_master";
+  timetable: UniversityTimetable;
+}
+
+function getPublishedMasterCacheKey(profile: {
+  id?: string;
+  branchCode?: string;
+  section?: string;
+  academicYear?: string;
+}): string {
+  const uid = (profile.id || "anon").trim();
+  const br = (profile.branchCode || "").trim().toUpperCase();
+  const sec = normalizeSection(profile.section || "");
+  const yr = (profile.academicYear || "1st Year").trim();
+  return `attendx_published_master_v1_${uid}_${br}_${sec}_${yr}`;
+}
+
+export function getPublishedMasterCache(profile?: StudentProfile | null): PublishedMasterCacheEntry | null {
+  if (typeof window === "undefined" || !profile?.branchCode || !profile?.section) return null;
+  try {
+    const raw = localStorage.getItem(getPublishedMasterCacheKey(profile));
+    if (!raw) return null;
+    const parsed: PublishedMasterCacheEntry = JSON.parse(raw);
+    if (
+      !parsed?.timetable ||
+      (parsed.branchCode || "").toUpperCase() !== profile.branchCode.toUpperCase() ||
+      normalizeSection(parsed.section) !== normalizeSection(profile.section) ||
+      ((parsed.academicYear || "1st Year") !== (profile.academicYear || "1st Year"))
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function setPublishedMasterCache(
+  profile: StudentProfile,
+  entry: PublishedMasterCacheEntry
+): void {
+  if (typeof window === "undefined" || !profile?.branchCode || !profile?.section) return;
+  try {
+    localStorage.setItem(getPublishedMasterCacheKey(profile), JSON.stringify(entry));
+  } catch (e) {
+    console.warn("Failed saving published master cache:", e);
+  }
 }
 
 export function getActiveTimetable(profile?: StudentProfile | null): UniversityTimetable | null {
   if (!profile) return null;
 
+  const serverCached = getPublishedMasterCache(profile);
+  const staticMatched = findTimetableForStudent({
+    branchCode: profile.branchCode,
+    section: profile.section,
+    timetableId: profile.activeTimetableId,
+    academicYear: profile.academicYear,
+    semester: profile.semester,
+  });
+
+  const authoritativeMaster = serverCached?.timetable || staticMatched;
+  const authoritativeMasterId =
+    serverCached?.versionId || authoritativeMaster?.id || profile.activeTimetableId || "";
+
   if (typeof window !== "undefined" && profile.id) {
     try {
-      // 1. Personal override if student customized personally
+      // 1. Personal customization ONLY for the currently active master version ID.
+      // Customizations made on older/archived versions remain preserved in storage
+      // and never silently mask a newly published Master Timetable.
       const key = getTimetableStorageKey(profile.id);
       const customRaw = localStorage.getItem(key);
       if (customRaw) {
         const customMap: Record<string, UniversityTimetable> = JSON.parse(customRaw);
-        if (profile.activeTimetableId && customMap[profile.activeTimetableId]) {
-          return customMap[profile.activeTimetableId];
+        const lookupIds = serverCached?.versionId
+          ? [serverCached.versionId]
+          : [authoritativeMasterId, profile.activeTimetableId].filter(Boolean);
+
+        for (const id of lookupIds) {
+          const customTt = customMap[id];
+          if (
+            customTt &&
+            (!customTt.academicYear ||
+              !profile.academicYear ||
+              customTt.academicYear === profile.academicYear) &&
+            (!customTt.branchCode ||
+              customTt.branchCode.toUpperCase() === (profile.branchCode || "").toUpperCase())
+          ) {
+            return customTt;
+          }
         }
       }
 
-      // 2. Class Admin official class timetable override
+      // 2. Class Admin official class timetable override (only when aligned with or newer than published master)
       if (profile.branchCode && profile.section) {
         const classRaw = localStorage.getItem(
           `attendx_class_timetable_${profile.branchCode}_${profile.section}`
         );
         if (classRaw) {
-          return JSON.parse(classRaw);
+          const classTt: UniversityTimetable & {
+            _baseVersionId?: string;
+            _updatedAt?: string;
+          } = JSON.parse(classRaw);
+
+          const sameYear =
+            !classTt.academicYear ||
+            !profile.academicYear ||
+            classTt.academicYear === profile.academicYear;
+
+          const notEclipsedByNewerServerMaster =
+            !serverCached ||
+            serverCached.source !== "published_database" ||
+            classTt._baseVersionId === serverCached.versionId ||
+            Boolean(
+              classTt._updatedAt &&
+                serverCached.publishedAt &&
+                new Date(classTt._updatedAt).getTime() >= new Date(serverCached.publishedAt).getTime()
+            );
+
+          if (sameYear && notEclipsedByNewerServerMaster) {
+            return classTt;
+          }
         }
       }
     } catch (e) {
@@ -477,15 +615,8 @@ export function getActiveTimetable(profile?: StudentProfile | null): UniversityT
     }
   }
 
-  // 3. Authoritative match by student profile branch, section, and academic year
-  const matched = findTimetableForStudent({
-    branchCode: profile.branchCode,
-    section: profile.section,
-    timetableId: profile.activeTimetableId,
-    academicYear: profile.academicYear,
-    semester: profile.semester,
-  });
-  if (matched) return matched;
+  // 3. Authoritative published DB master or matching static timetable
+  if (authoritativeMaster) return authoritativeMaster;
 
   // 4. Administrator fallback ONLY
   if (profile.role === "admin") {
@@ -494,6 +625,100 @@ export function getActiveTimetable(profile?: StudentProfile | null): UniversityT
 
   // 5. Strictly zero universal fallbacks (never fall back to IT Section-B for students)
   return null;
+}
+
+/**
+ * Fetches the authoritative live published timetable for the logged-in student/CR
+ * from GET /api/timetable/active (no-store), updates local master cache + session metadata,
+ * and returns the effective resolved timetable (preserving valid personal/CR overrides).
+ */
+export async function syncActiveTimetableFromServer(
+  profile?: StudentProfile | null
+): Promise<{
+  timetable: UniversityTimetable | null;
+  profile: StudentProfile | null;
+  source?: "published_database" | "static_master" | "cache";
+  versionId?: string;
+}> {
+  const currentProfile = profile !== undefined ? profile : getStoredProfile();
+  if (!currentProfile || typeof window === "undefined") {
+    return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+  }
+
+  const token = getSessionToken();
+  if (!token || currentProfile.role === "admin") {
+    return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+  }
+
+  try {
+    const res = await fetch("/api/timetable/active", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+    }
+
+    const data = await res.json();
+    if (!data?.success || !data?.timetable) {
+      return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+    }
+
+    const fetchedTt: UniversityTimetable = data.timetable;
+    const sameBranch =
+      !currentProfile.branchCode ||
+      (fetchedTt.branchCode || "").toUpperCase() === currentProfile.branchCode.toUpperCase();
+    const sameSection =
+      !currentProfile.section ||
+      normalizeSection(fetchedTt.section) === normalizeSection(currentProfile.section);
+
+    if (!sameBranch || !sameSection) {
+      return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+    }
+
+    const versionId = String(data.versionId || fetchedTt.id);
+    const publishedEntry: PublishedMasterCacheEntry = {
+      versionId,
+      versionLabel: data.versionLabel,
+      publishedAt: data.publishedAt,
+      academicYear: data.academicYear || fetchedTt.academicYear || currentProfile.academicYear,
+      semester: data.semester || fetchedTt.semester || currentProfile.semester,
+      branchCode: currentProfile.branchCode,
+      section: normalizeSection(currentProfile.section),
+      source: data.source === "published_database" ? "published_database" : "static_master",
+      timetable: {
+        ...fetchedTt,
+        id: versionId,
+      },
+    };
+
+    setPublishedMasterCache(currentProfile, publishedEntry);
+
+    let updatedProfile = currentProfile;
+    if (
+      currentProfile.activeTimetableId !== versionId ||
+      (publishedEntry.semester && currentProfile.semester !== publishedEntry.semester)
+    ) {
+      updatedProfile = {
+        ...currentProfile,
+        activeTimetableId: versionId,
+        semester: publishedEntry.semester || currentProfile.semester,
+      };
+      setCurrentUser(updatedProfile);
+    }
+
+    return {
+      timetable: getActiveTimetable(updatedProfile),
+      profile: updatedProfile,
+      source: publishedEntry.source,
+      versionId,
+    };
+  } catch (err) {
+    console.warn("Live timetable sync failed, using local cache:", err);
+    return { timetable: getActiveTimetable(currentProfile), profile: currentProfile, source: "cache" };
+  }
 }
 
 export function saveOfficialClassTimetable(
@@ -542,7 +767,13 @@ export function saveOfficialClassTimetable(
 
   try {
     const key = `attendx_class_timetable_${timetable.branchCode}_${timetable.section}`;
-    localStorage.setItem(key, JSON.stringify(timetable));
+    const serverCached = getPublishedMasterCache(caller as StudentProfile);
+    const stampedTimetable = {
+      ...timetable,
+      _baseVersionId: serverCached?.versionId || timetable.id,
+      _updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(key, JSON.stringify(stampedTimetable));
 
     // Also dispatch notification to entire class
     createClassAnnouncement({
@@ -566,11 +797,13 @@ export function resetCustomTimetable(profile?: StudentProfile | null): Universit
   const currentProfile = profile !== undefined ? profile : getStoredProfile();
   if (typeof window !== "undefined" && currentProfile?.id) {
     try {
+      const serverCached = getPublishedMasterCache(currentProfile);
       const key = getTimetableStorageKey(currentProfile.id);
       const raw = localStorage.getItem(key);
       if (raw) {
         const map = JSON.parse(raw);
-        delete map[currentProfile.activeTimetableId];
+        if (currentProfile.activeTimetableId) delete map[currentProfile.activeTimetableId];
+        if (serverCached?.versionId) delete map[serverCached.versionId];
         localStorage.setItem(key, JSON.stringify(map));
       }
     } catch (e) {

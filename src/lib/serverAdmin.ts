@@ -33,6 +33,7 @@ import {
   findTimetableForStudent,
 } from "@/data/extractedTimetables";
 import { inferYearFromSemester, validateUniversityPdfImport } from "@/lib/universityPdfTimetableParser";
+import { selectActivePublishedTimetable } from "@/lib/timetableActiveResolver";
 import { seedUserForTesting } from "@/lib/serverAuth";
 
 // In-memory test store for offline development and fast test runner execution
@@ -987,62 +988,60 @@ export async function serverPublishTimetable(
       }
       versionRecord.publishedBy = authRes.userId;
 
-      // Deactivate/archive previously active versions for this exact academic context
-      await supabase
-        .from("published_timetable_versions")
-        .update({ is_active: false, status: "archived" })
-        .eq("branch_code", branchCode)
-        .eq("section", section)
-        .eq("batch", effectiveBatch)
-        .eq("academic_year", academicYear)
-        .eq("semester", semester);
+      const archiveAllBatches = effectiveBatch === "ALL";
 
-      // Insert new version
+      // Atomically archive existing active scope siblings + insert new version via locked Postgres RPC
+      const rpcEntry = {
+        id: versionRecord.id,
+        branch_code: branchCode,
+        section,
+        batch: effectiveBatch,
+        academic_session: academicSession,
+        academic_year: academicYear,
+        semester,
+        version_label: versionLabel,
+        published_by: versionRecord.publishedBy,
+        published_by_email: adminUser.email,
+        published_at: versionRecord.publishedAt,
+        timetable_data: versionRecord.timetableData,
+        slot_count: publishedSlots.length,
+        archive_all_batches: archiveAllBatches,
+      };
+
+      const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+        "publish_single_timetable_atomic",
+        { p_entry: rpcEntry }
+      );
+
+      if (rpcErr) {
+        if (
+          rpcErr.code === "PGRST202" ||
+          /publish_single_timetable_atomic/i.test(rpcErr.message)
+        ) {
+          throw new Error(
+            "Required atomic publish RPC function `publish_single_timetable_atomic` is not installed in Supabase. Apply migration `20261211000100_atomic_single_timetable_rpc_and_unique_active.sql` first."
+          );
+        }
+        throw new Error(rpcErr.message);
+      }
+
+      if (!rpcResult?.success) {
+        throw new Error("Atomic single-scope publish aborted without committing.");
+      }
+
       const { data: inserted, error: insErr } = await supabase
         .from("published_timetable_versions")
-        .insert({
-          id: versionRecord.id,
-          branch_code: branchCode,
-          section: section,
-          batch: effectiveBatch,
-          academic_session: academicSession,
-          academic_year: academicYear,
-          semester,
-          version_label: versionLabel,
-          published_by: versionRecord.publishedBy,
-          published_by_email: adminUser.email,
-          published_at: versionRecord.publishedAt,
-          timetable_data: versionRecord.timetableData,
-          slot_count: publishedSlots.length,
-          is_active: true,
-          status: "active",
-        })
-        .select()
+        .select("*")
+        .eq("id", versionRecord.id)
         .single();
 
-      if (insErr) {
-        throw new Error(insErr.message);
+      if (insErr || !inserted) {
+        return { success: true, version: versionRecord };
       }
 
       return {
         success: true,
-        version: {
-          id: inserted.id,
-          branchCode: inserted.branch_code,
-          section: inserted.section,
-          batch: inserted.batch,
-          academicSession: inserted.academic_session,
-          academicYear: inserted.academic_year || academicYear,
-          semester: inserted.semester,
-          versionLabel: inserted.version_label,
-          publishedBy: inserted.published_by,
-          publishedByEmail: inserted.published_by_email,
-          publishedAt: inserted.published_at,
-          timetableData: inserted.timetable_data,
-          slotCount: inserted.slot_count,
-          isActive: inserted.is_active,
-          status: inserted.status || "active",
-        },
+        version: mapSupabaseVersionRow(inserted),
       };
     } catch (err: any) {
       if (process.env.NODE_ENV === "production") {
@@ -1059,9 +1058,30 @@ export async function serverPublishTimetable(
     };
   }
 
-  // In-memory store fallback
-  serverAdminStore.setPublishedTimetable(versionRecord);
-  return { success: true, version: versionRecord };
+  // In-memory store fallback: serialized to match Postgres pg_advisory_xact_lock(88421001).
+  // Complete ALL publishes archive all batches in scope; P1/P2 publishes archive only their own batch.
+  const archiveAllBatches = effectiveBatch === "ALL";
+  return runSerializedMemoryPdfTx(async () => {
+    for (const existing of serverAdminStore.getAllPublishedTimetables()) {
+      const existingBatch = (existing.batch || "ALL").trim().toUpperCase();
+      if (
+        existing.isActive &&
+        existing.branchCode.trim().toUpperCase() === branchCode &&
+        normalizeSection(existing.section) === section &&
+        (existing.academicYear || "1st Year").trim() === academicYear &&
+        (existing.semester || "").trim() === semester &&
+        (archiveAllBatches || existingBatch === effectiveBatch)
+      ) {
+        serverAdminStore.setPublishedTimetable({
+          ...existing,
+          isActive: false,
+          status: "archived",
+        });
+      }
+    }
+    serverAdminStore.setPublishedTimetable(versionRecord);
+    return { success: true, version: versionRecord };
+  });
 }
 
 /**
@@ -1950,37 +1970,72 @@ export async function serverActivateTimetable(
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const supabase = await getSupabaseAdminClient();
   if (!supabase) {
-    const localTarget = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === versionId);
-    if (!localTarget) {
-      return { success: false, error: "Timetable version not found." };
-    }
-    if (
-      !localTarget.branchCode?.trim() ||
-      !localTarget.section?.trim() ||
-      !localTarget.academicYear?.trim() ||
-      !localTarget.semester?.trim()
-    ) {
-      return {
-        success: false,
-        error: "Activation blocked: Target timetable version has missing or ambiguous scope metadata.",
-      };
-    }
-    const localSlots = localTarget.timetableData?.slots || [];
-    if (localSlots.length === 0) {
-      return {
-        success: false,
-        error: "Activation blocked: Cannot activate an empty/incomplete timetable version.",
-      };
-    }
-    const localConsistency = inspectTimetableConsistency(localTarget.timetableData);
-    if (!localConsistency.isValid) {
-      return {
-        success: false,
-        error: `Activation blocked: ${localConsistency.issues.length} validation error(s) remain (${localConsistency.issues[0]?.message || ""}).`,
-      };
-    }
-    serverAdminStore.setPublishedTimetable({ ...localTarget, isActive: true, status: "active" });
-    return { success: true };
+    return runSerializedMemoryPdfTx(async () => {
+      const localTarget = serverAdminStore.getAllPublishedTimetables().find((v) => v.id === versionId);
+      if (!localTarget) {
+        return { success: false, error: "Timetable version not found." };
+      }
+      if (
+        !localTarget.branchCode?.trim() ||
+        !localTarget.section?.trim() ||
+        !localTarget.academicYear?.trim() ||
+        !localTarget.semester?.trim()
+      ) {
+        return {
+          success: false,
+          error: "Activation blocked: Target timetable version has missing or ambiguous scope metadata.",
+        };
+      }
+      const localSlots = localTarget.timetableData?.slots || [];
+      if (localSlots.length === 0) {
+        return {
+          success: false,
+          error: "Activation blocked: Cannot activate an empty/incomplete timetable version.",
+        };
+      }
+      const localConsistency = inspectTimetableConsistency(localTarget.timetableData);
+      if (!localConsistency.isValid) {
+        return {
+          success: false,
+          error: `Activation blocked: ${localConsistency.issues.length} validation error(s) remain (${localConsistency.issues[0]?.message || ""}).`,
+        };
+      }
+
+      const localBatch = (localTarget.batch || "ALL").trim().toUpperCase();
+      const scopesAffected = localTarget.timetableData?._importBatch?.scopesAffected;
+      const matchingScopeEntry = Array.isArray(scopesAffected)
+        ? scopesAffected.find((sc: any) => sc?.versionId === localTarget.id)
+        : undefined;
+      const isPartialAll =
+        localBatch === "ALL" &&
+        matchingScopeEntry !== undefined &&
+        (matchingScopeEntry.archiveAllBatches === false ||
+          (matchingScopeEntry.archiveAllBatches === undefined &&
+            String(matchingScopeEntry.importMode || "").trim().toUpperCase() === "MERGE_PARTIAL"));
+      const archiveAllBatches = localBatch === "ALL" && !isPartialAll;
+
+      for (const existing of serverAdminStore.getAllPublishedTimetables()) {
+        const existingBatch = (existing.batch || "ALL").trim().toUpperCase();
+        if (
+          existing.isActive &&
+          existing.id !== localTarget.id &&
+          existing.branchCode.trim().toUpperCase() === localTarget.branchCode.trim().toUpperCase() &&
+          normalizeSection(existing.section) === normalizeSection(localTarget.section) &&
+          (existing.academicYear || "1st Year").trim() ===
+            (localTarget.academicYear || "1st Year").trim() &&
+          (existing.semester || "").trim() === (localTarget.semester || "").trim() &&
+          (archiveAllBatches || existingBatch === localBatch)
+        ) {
+          serverAdminStore.setPublishedTimetable({
+            ...existing,
+            isActive: false,
+            status: "archived",
+          });
+        }
+      }
+      serverAdminStore.setPublishedTimetable({ ...localTarget, isActive: true, status: "active" });
+      return { success: true };
+    });
   }
 
   if (!uuidRegex.test((versionId || "").trim())) {
@@ -2029,21 +2084,27 @@ export async function serverActivateTimetable(
       };
     }
 
-    // Archive other active versions for the same academic scope
-    await supabase
-      .from("published_timetable_versions")
-      .update({ is_active: false, status: "archived" })
-      .eq("branch_code", target.branch_code)
-      .eq("section", target.section)
-      .eq("batch", target.batch)
-      .eq("academic_year", target.academic_year || "1st Year")
-      .eq("semester", target.semester);
+    // Atomically lock, archive other active siblings, and activate target version
+    const { data: rpcResult, error: rpcErr } = await supabase.rpc(
+      "activate_timetable_version_atomic",
+      { p_version_id: versionId }
+    );
 
-    // Set this version to active
-    await supabase
-      .from("published_timetable_versions")
-      .update({ is_active: true, status: "active" })
-      .eq("id", versionId);
+    if (rpcErr) {
+      if (
+        rpcErr.code === "PGRST202" ||
+        /activate_timetable_version_atomic/i.test(rpcErr.message)
+      ) {
+        throw new Error(
+          "Required atomic activation RPC function `activate_timetable_version_atomic` is not installed in Supabase. Apply migration `20261211000100_atomic_single_timetable_rpc_and_unique_active.sql` first."
+        );
+      }
+      throw new Error(rpcErr.message);
+    }
+
+    if (!rpcResult?.success) {
+      throw new Error("Atomic version activation aborted without committing.");
+    }
 
     return { success: true };
   } catch (err: any) {
@@ -2418,6 +2479,102 @@ function mapSupabaseVersionRow(row: any): PublishedTimetableVersion {
     slotCount: row.slot_count,
     isActive: row.is_active,
     status: row.status || (row.is_active ? "active" : "archived"),
+  };
+}
+
+/**
+ * Resolves the active published master timetable for a student/CR/class scope from
+ * Supabase `published_timetable_versions` (or in-memory store when offline), strictly
+ * falling back to matching static master data only when no published DB record exists.
+ */
+export async function serverResolveActiveTimetableForScope(context: {
+  academicYear?: string;
+  semester?: string;
+  branchCode: string;
+  section: string;
+  batch?: string;
+}): Promise<{
+  source: "published_database" | "static_master" | "none";
+  version: PublishedTimetableVersion | null;
+  timetable: UniversityTimetable | null;
+}> {
+  const academicYear = (context.academicYear || "1st Year").trim();
+  const branchCode = (context.branchCode || "").trim().toUpperCase();
+  const section = normalizeSection(context.section);
+  const batch = (context.batch || "ALL").trim().toUpperCase();
+  const semester = (context.semester || "").trim();
+
+  if (branchCode && section) {
+    const supabase = await getSupabaseAdminClient();
+    if (supabase) {
+      try {
+        const { data: rows, error: dbErr } = await supabase
+          .from("published_timetable_versions")
+          .select("*")
+          .eq("is_active", true)
+          .eq("branch_code", branchCode)
+          .eq("section", section)
+          .eq("academic_year", academicYear)
+          .order("published_at", { ascending: false })
+          .limit(50);
+
+        if (!dbErr && rows && rows.length > 0) {
+          const mapped = rows.map(mapSupabaseVersionRow);
+          const selected = selectActivePublishedTimetable(mapped, {
+            academicYear,
+            semester,
+            branchCode,
+            section,
+            batch,
+          });
+          if (selected?.timetableData) {
+            return {
+              source: "published_database",
+              version: selected,
+              timetable: selected.timetableData,
+            };
+          }
+        }
+      } catch (err) {
+        console.warn("Error resolving active timetable from Supabase:", err);
+      }
+    } else {
+      const localVersions = serverAdminStore.getAllPublishedTimetables();
+      const selected = selectActivePublishedTimetable(localVersions, {
+        academicYear,
+        semester,
+        branchCode,
+        section,
+        batch,
+      });
+      if (selected?.timetableData) {
+        return {
+          source: "published_database",
+          version: selected,
+          timetable: selected.timetableData,
+        };
+      }
+    }
+  }
+
+  const staticTimetable = findTimetableForStudent({
+    branchCode,
+    section,
+    academicYear,
+    semester,
+  });
+  if (staticTimetable) {
+    return {
+      source: "static_master",
+      version: null,
+      timetable: staticTimetable,
+    };
+  }
+
+  return {
+    source: "none",
+    version: null,
+    timetable: null,
   };
 }
 

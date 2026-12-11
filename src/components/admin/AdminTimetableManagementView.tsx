@@ -98,7 +98,10 @@ export default function AdminTimetableManagementView({
   >([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isPublishingUpload, setIsPublishingUpload] = useState(false);
+  const [activatingVersionId, setActivatingVersionId] = useState<string | null>(null);
   const [uploadSuccessToast, setUploadSuccessToast] = useState<string | null>(null);
+  const publishInFlightRef = useRef(false);
+  const activateInFlightRef = useRef<string | null>(null);
 
   // Consistency Inspector State
   const [consistencyResult, setConsistencyResult] = useState<{
@@ -337,9 +340,10 @@ export default function AdminTimetableManagementView({
     }
   };
 
-  // Commit and publish uploaded timetable
+  // Commit and publish uploaded timetable (guarded against concurrent/double submit)
   const handleConfirmPublishUpload = async () => {
-    if (!parsedPreview) return;
+    if (!parsedPreview || publishInFlightRef.current || isPublishingUpload) return;
+    publishInFlightRef.current = true;
     setIsPublishingUpload(true);
     setUploadError(null);
 
@@ -380,12 +384,57 @@ export default function AdminTimetableManagementView({
     } catch (err: any) {
       setUploadError(err.message || "Failed to publish timetable.");
     } finally {
+      publishInFlightRef.current = false;
+      setIsPublishingUpload(false);
+    }
+  };
+
+  // Publish active grid schedule (guarded against rapid/double clicks)
+  const handlePublishGridSchedule = async () => {
+    if (!currentTimetable || publishInFlightRef.current || isPublishingUpload) return;
+    publishInFlightRef.current = true;
+    setIsPublishingUpload(true);
+    try {
+      const token = getSessionToken();
+      const res = await fetch("/api/admin/timetable", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          branchCode: selectedBranch,
+          section: selectedSection,
+          scope: "ALL_BATCHES",
+          academicYear: selectedYear,
+          academicSession: "2026-27",
+          semester: selectedSemester,
+          timetable: currentTimetable,
+          versionLabel: `v-${selectedYear.replace(/\s+/g, "")}-${Date.now().toString().slice(-4)}`,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setUploadSuccessToast(
+          `Published timetable for ${selectedYear} ${selectedBranch} ${selectedSection}!`
+        );
+        setTimeout(() => setUploadSuccessToast(null), 4000);
+        await fetchVersions();
+        if (onTimetableUpdated) onTimetableUpdated();
+      } else {
+        alert(data.error || "Failed to publish timetable.");
+      }
+    } finally {
+      publishInFlightRef.current = false;
       setIsPublishingUpload(false);
     }
   };
 
   // Version lifecycle actions: Activate, Archive, Delete
   const handleActivateVersion = async (versionId: string) => {
+    if (activateInFlightRef.current) return;
+    activateInFlightRef.current = versionId;
+    setActivatingVersionId(versionId);
     try {
       const token = getSessionToken();
       const res = await fetch("/api/admin/timetable", {
@@ -402,6 +451,9 @@ export default function AdminTimetableManagementView({
       }
     } catch (e) {
       console.error("Error activating version:", e);
+    } finally {
+      activateInFlightRef.current = null;
+      setActivatingVersionId(null);
     }
   };
 
@@ -720,39 +772,11 @@ export default function AdminTimetableManagementView({
               </button>
 
               <button
-                onClick={async () => {
-                  const token = getSessionToken();
-                  const res = await fetch("/api/admin/timetable", {
-                    method: "POST",
-                    headers: {
-                      "Content-Type": "application/json",
-                      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                    },
-                    body: JSON.stringify({
-                      branchCode: selectedBranch,
-                      section: selectedSection,
-                      scope: "ALL_BATCHES",
-                      academicYear: selectedYear,
-                      academicSession: "2026-27",
-                      semester: selectedSemester,
-                      timetable: currentTimetable,
-                      versionLabel: `v-${selectedYear.replace(/\s+/g, "")}-${Date.now().toString().slice(-4)}`,
-                    }),
-                  });
-                  const data = await res.json();
-                  if (res.ok && data.success) {
-                    setUploadSuccessToast(
-                      `Published timetable for ${selectedYear} ${selectedBranch} ${selectedSection}!`
-                    );
-                    setTimeout(() => setUploadSuccessToast(null), 4000);
-                    fetchVersions();
-                  } else {
-                    alert(data.error || "Failed to publish timetable.");
-                  }
-                }}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 shadow-md shadow-indigo-600/25 flex items-center gap-1.5"
+                onClick={handlePublishGridSchedule}
+                disabled={isPublishingUpload}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-md shadow-indigo-600/25 flex items-center gap-1.5"
               >
-                <Sparkles className="w-3.5 h-3.5" /> Publish Active Schedule
+                <Sparkles className="w-3.5 h-3.5" /> {isPublishingUpload ? "Publishing..." : "Publish Active Schedule"}
               </button>
             </div>
           </div>
@@ -1341,9 +1365,10 @@ export default function AdminTimetableManagementView({
                             {!v.isActive ? (
                               <button
                                 onClick={() => handleActivateVersion(v.id)}
-                                className="px-2.5 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 transition-colors"
+                                disabled={Boolean(activatingVersionId)}
+                                className="px-2.5 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed dark:bg-emerald-950/60 dark:text-emerald-300 transition-colors"
                               >
-                                Activate
+                                {activatingVersionId === v.id ? "Activating..." : "Activate"}
                               </button>
                             ) : (
                               <button

@@ -402,16 +402,34 @@ export async function authenticateCredentials(
 
         const resolvedBatch = profile?.batch || appMeta.batch || "P1";
         const academicYear = profile?.academic_year || appMeta.academic_year || "1st Year";
-        const semester = profile?.semester || (academicYear === "2nd Year" ? "Semester III" : "Semester I");
+        let semester = profile?.semester || (academicYear === "2nd Year" ? "Semester III" : "Semester I");
 
-        const matchedTimetable = findTimetableForStudent({
-          branchCode: resolvedBranchCode,
-          section: resolvedSection,
-          academicYear,
-          semester,
-        });
+        const { serverResolveActiveTimetableForScope } = await import("@/lib/serverAdmin");
+        const resolvedServerTt =
+          role === "admin"
+            ? null
+            : await serverResolveActiveTimetableForScope({
+                branchCode: resolvedBranchCode,
+                section: resolvedSection,
+                academicYear,
+                semester,
+                batch: resolvedBatch,
+              });
 
-        const activeTimetableId = matchedTimetable?.id || "";
+        if (resolvedServerTt?.version?.semester) {
+          semester = resolvedServerTt.version.semester;
+        }
+
+        const matchedTimetable =
+          resolvedServerTt?.timetable ||
+          findTimetableForStudent({
+            branchCode: resolvedBranchCode,
+            section: resolvedSection,
+            academicYear,
+            semester,
+          });
+
+        const activeTimetableId = resolvedServerTt?.version?.id || matchedTimetable?.id || "";
 
         const userObj: UserAccount = {
           id: profile?.id || authResult.user.id,
@@ -726,6 +744,29 @@ export async function rotateUserPassword(
       console.error("Supabase password rotation error:", err);
       return { success: false, error: "Failed to update password in Supabase Auth.", statusCode: 500 };
     }
+  }
+
+  const offlineTarget =
+    serverUsersStore.get(targetEmail) ||
+    serverUsersStore.get(normalizedIdentifier.toLowerCase());
+  if (offlineTarget) {
+    if (
+      offlineTarget.role === "student" &&
+      offlineTarget.passwordChangeConsumed &&
+      options?.isStudentSelfService !== false &&
+      options?.callerRole !== "admin"
+    ) {
+      return {
+        success: false,
+        statusCode: 403,
+        error:
+          "Access Denied: You have already consumed your one permitted self-service password change. Subsequent password resets must be requested from your Administrator.",
+      };
+    }
+    offlineTarget.rawPassword = newPassword;
+    offlineTarget.passwordChangeConsumed = true;
+    offlineTarget.requiresPasswordChange = false;
+    serverUsersStore.set(targetEmail, offlineTarget);
   }
 
   return { success: true, message: "Password updated and rotated successfully." };

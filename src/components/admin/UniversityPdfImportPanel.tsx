@@ -119,6 +119,7 @@ export default function UniversityPdfImportPanel({
   const [canRetryUpload, setCanRetryUpload] = useState(false);
 
   const uploadInFlightRef = useRef(false);
+  const publishingInFlightRef = useRef(false);
   const activeXhrRef = useRef<XMLHttpRequest | null>(null);
   const activeAbortCtrlRef = useRef<AbortController | null>(null);
   const userCancelledRef = useRef(false);
@@ -808,7 +809,16 @@ export default function UniversityPdfImportPanel({
   };
 
   const handlePublishSelected = async () => {
-    if (!preview || !confirmPublish || selectedTimetables.length === 0) return;
+    if (
+      !preview ||
+      !confirmPublish ||
+      selectedTimetables.length === 0 ||
+      publishingInFlightRef.current ||
+      publishing
+    ) {
+      return;
+    }
+    publishingInFlightRef.current = true;
     setErrorMsg(null);
     setPublishing(true);
 
@@ -847,6 +857,7 @@ export default function UniversityPdfImportPanel({
     } catch (err: any) {
       setErrorMsg(err?.message || "Failed to publish selected timetables.");
     } finally {
+      publishingInFlightRef.current = false;
       setPublishing(false);
     }
   };

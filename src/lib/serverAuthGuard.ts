@@ -236,8 +236,8 @@ export async function verifyServerSession(req: NextRequest): Promise<VerifiedSes
           : (resolvedBranchName || (resolvedBranchCode ? getBranchFullName(resolvedBranchCode) : "Engineering"));
       resolvedSection = authoritativeRole === "admin" ? "" : normalizeSection(resolvedSection);
 
-      const academicYear = profile?.academic_year || authUser.app_metadata?.academic_year || "1st Year";
-      const semester = profile?.semester || (academicYear === "2nd Year" ? "Semester III" : "Semester I");
+      const academicYear = profile?.academic_year || authUser.app_metadata?.academic_year || hmacUser?.academicYear || "1st Year";
+      const semester = profile?.semester || authUser.app_metadata?.semester || hmacUser?.semester || (academicYear === "2nd Year" ? "Semester III" : "Semester I");
 
       const matchedTimetable = authoritativeRole === "admin"
         ? UNIVERSITY_DATABASE.timetables[0]
@@ -255,11 +255,11 @@ export async function verifyServerSession(req: NextRequest): Promise<VerifiedSes
         fullName: profile?.full_name || authUser.user_metadata?.full_name || (authoritativeRole === "admin" ? "AttendX Administrator" : "User"),
         email: userEmail,
         role: authoritativeRole,
-        degree: profile?.degree || "B.Tech",
+        degree: profile?.degree || hmacUser?.degree || "B.Tech",
         branch: resolvedBranchName,
         branchCode: resolvedBranchCode,
         section: resolvedSection,
-        batch: profile?.batch || "P1",
+        batch: profile?.batch || authUser.app_metadata?.batch || hmacUser?.batch || "P1",
         semester,
         academicYear,
         academicSession: profile?.academic_session || "2026-27",

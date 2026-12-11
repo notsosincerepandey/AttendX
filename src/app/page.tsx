@@ -19,6 +19,7 @@ import {
   getTodayDateStr,
   resetToDemoData,
   clearAttendanceData,
+  syncActiveTimetableFromServer,
 } from "@/lib/storage";
 import { computeDashboardStats } from "@/lib/attendanceCalculator";
 import { getEffectiveSlotsForDate } from "@/lib/timetableOverrides";
@@ -55,6 +56,16 @@ export default function Dashboard() {
     setRecords(att);
     setTimetable(tt);
     setTodayStr(getTodayDateStr());
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) setTimetable(synced.timetable);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (!profile) {

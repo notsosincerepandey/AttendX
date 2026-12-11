@@ -11,6 +11,7 @@ import {
   getStoredProfile,
   getStoredAttendance,
   getActiveTimetable,
+  syncActiveTimetableFromServer,
 } from "@/lib/storage";
 import { computeDashboardStats } from "@/lib/attendanceCalculator";
 import {
@@ -58,6 +59,16 @@ export default function AnalyticsPage() {
     setProfile(prof);
     setRecords(att);
     setTimetable(tt);
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) setTimetable(synced.timetable);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (!profile) {

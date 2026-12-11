@@ -16,6 +16,7 @@ import {
   markLabSession,
   saveStoredAttendance,
   getTodayDateStr,
+  syncActiveTimetableFromServer,
 } from "@/lib/storage";
 import { getEffectiveSlotsForDate } from "@/lib/timetableOverrides";
 import {
@@ -56,6 +57,16 @@ export default function MarkAttendancePage() {
     setTimetable(tt);
     setRecords(att);
     setSelectedDate(today);
+
+    let cancelled = false;
+    syncActiveTimetableFromServer(prof).then((synced) => {
+      if (cancelled) return;
+      if (synced.profile) setProfile(synced.profile);
+      if (synced.timetable) setTimetable(synced.timetable);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (!profile) {

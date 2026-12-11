@@ -1,36 +1,93 @@
 /**
- * Phase 1.5 Authentication Security Remediation Test Suite
- * Tests server-side role enforcement, token verification, role escalation prevention, and password rotation
+ * Phase 1.5 Authentication Security Remediation Test Suite (Isolated Offline Unit Tests)
+ * Tests server-side role enforcement, token verification, role escalation prevention, and password rotation.
+ * Live Supabase GoTrue integration tests live separately in scripts/test_test_project_gotrue_api.ts.
  */
-import fs from "fs";
-import path from "path";
 
-// Load .env.local
-const envPath = path.resolve(process.cwd(), ".env.local");
-if (fs.existsSync(envPath)) {
-  const content = fs.readFileSync(envPath, "utf-8");
-  content.split("\n").forEach((line) => {
-    const match = line.match(/^\s*([\w.-]+)\s*=\s*(.*)?\s*$/);
-    if (match) {
-      let val = match[2] || "";
-      if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
-      process.env[match[1]] = val.trim();
-    }
-  });
-}
+// Strictly isolate offline vault tests so mock credentials never hit live Supabase even if .env.local exists
+process.env.NEXT_PUBLIC_SUPABASE_URL = "";
+process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "";
+process.env.SUPABASE_SERVICE_ROLE_KEY = "";
+process.env.CRON_SECRET = process.env.CRON_SECRET || "test-isolated-auth-secret-2026";
+(process.env as any).NODE_ENV = "test";
 
 import {
   authenticateCredentials,
   registerStudentAccount,
-  createServerSessionToken,
   authenticateTokenOffline,
   rotateUserPassword,
+  seedUserForTesting,
 } from "../src/lib/serverAuth";
 
 async function runAuthRemediationTests() {
   console.log("=== AttendX Phase 1.5: Authentication Remediation Test Suite ===\n");
   let passed = 0;
   let failed = 0;
+
+  const testDevPass = process.env.DEV_SEED_PASSWORD || "test_dev_seed_2026_key";
+  process.env.DEV_SEED_PASSWORD = testDevPass;
+
+  // Seed deterministic offline mock fixtures for unit assertions
+  seedUserForTesting({
+    id: "mock-admin-001",
+    fullName: "Mock Admin",
+    email: "admin@mmmut.ac.in",
+    role: "admin",
+    degree: "B.Tech",
+    branch: "Administration",
+    branchCode: "ADMIN",
+    section: "",
+    batch: "ALL",
+    semester: "N/A",
+    academicSession: "2026-27",
+    academicYear: "1st Year",
+    attendanceThreshold: 75,
+    activeTimetableId: "",
+    rawPassword: testDevPass,
+    isActive: true,
+    status: "ACTIVE",
+  });
+  seedUserForTesting({
+    id: "mock-cr-it-secb-001",
+    fullName: "Mock CR IT SEC-B",
+    email: "cr.it@mmmut.ac.in",
+    role: "class_admin",
+    degree: "B.Tech",
+    branch: "Information Technology",
+    branchCode: "IT",
+    section: "SEC-B",
+    batch: "P1",
+    semester: "Semester II",
+    academicSession: "2026-27",
+    academicYear: "1st Year",
+    managedBranchCode: "IT",
+    managedSection: "SEC-B",
+    managedBatch: "ALL",
+    attendanceThreshold: 75,
+    activeTimetableId: "",
+    rawPassword: testDevPass,
+    isActive: true,
+    status: "ACTIVE",
+  });
+  seedUserForTesting({
+    id: "mock-student-001",
+    fullName: "Mock Guest Student",
+    email: "student@mmmut.ac.in",
+    role: "student",
+    degree: "B.Tech",
+    branch: "Information Technology",
+    branchCode: "IT",
+    section: "SEC-B",
+    batch: "P2",
+    semester: "Semester II",
+    academicSession: "2026-27",
+    academicYear: "1st Year",
+    attendanceThreshold: 75,
+    activeTimetableId: "",
+    rawPassword: testDevPass,
+    isActive: true,
+    status: "ACTIVE",
+  });
 
   function report(name: string, ok: boolean, details?: string) {
     if (ok) {
@@ -44,7 +101,6 @@ async function runAuthRemediationTests() {
 
   // 1. Password Stripping & Sanitization
   console.log("--- 1. Testing Credential Sanitization (Zero Password Leakage) ---");
-  const testDevPass = process.env.DEV_SEED_PASSWORD || "test_dev_seed_2026_key";
   const authRes = await authenticateCredentials("admin@mmmut.ac.in", testDevPass);
   report(
     "1a. Authenticates admin on the server",
@@ -141,8 +197,11 @@ async function runAuthRemediationTests() {
     reauthNew.success === true
   );
 
-  // Reset back to test password for continued non-destructive testing
-  await rotateUserPassword(testRotateEmail, testDevPass);
+  // Reset back to test password for continued non-destructive testing (admin-initiated reset)
+  await rotateUserPassword(testRotateEmail, testDevPass, {
+    isStudentSelfService: false,
+    callerRole: "admin",
+  });
 
   // 6. Push Subscription Schema Integrity
   console.log("\n--- 6. Testing Push Subscription Schema & Isolation ---");
